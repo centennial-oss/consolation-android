@@ -54,6 +54,40 @@ val libuvcNumTransferBufs: Int? =
     findProperty("consolation.libuvc.numTransferBuffers")?.toString()?.trim()?.toIntOrNull()
         ?.takeIf { candidate -> candidate in 3..128 }
 
+/**
+ * Packages the repo-root THIRD_PARTY_NOTICES.txt as an asset, so the notices the app
+ * shows (About > Open-source licenses) are the same file the repository ships.
+ */
+abstract class PackageThirdPartyNoticesTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val notices: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun run() {
+        val out = outputDir.get().asFile
+        out.mkdirs()
+        notices.get().asFile.copyTo(File(out, "third_party_notices.txt"), overwrite = true)
+    }
+}
+
+val packageThirdPartyNotices =
+    tasks.register<PackageThirdPartyNoticesTask>("packageThirdPartyNotices") {
+        notices.set(rootProject.rootDir.parentFile.resolve("THIRD_PARTY_NOTICES.txt"))
+    }
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            packageThirdPartyNotices,
+            PackageThirdPartyNoticesTask::outputDir,
+        )
+    }
+}
+
 android {
     namespace = "org.centennialoss.consolation"
     compileSdk {

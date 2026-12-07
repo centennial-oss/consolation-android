@@ -81,9 +81,14 @@
     <string name="about_utility_body">Consolation is a USB Capture Card utility for viewing gaming consoles, Raspberry Pis, and other HDMI devices on Android tablets.</string>
     <string name="about_uvc_required_body">External USB Video Class (UVC) capture hardware is required.</string>
     <string name="about_privacy_body">Consolation is 100% private. It does not collect analytics or snoop on your usage. Nothing ever leaves your device. Period.</string>
-    <string name="about_open_source_body">This software is completely free and open source for you to enjoy.</string>
+    <string name="about_open_source_body">This software is completely free and open source for you to enjoy. It includes open-source components; see Licenses.</string>
     <string name="about_privacy_policy_button">Privacy Policy</string>
     <string name="about_github_button">GitHub</string>
+    <string name="about_licenses_button">Licenses</string>
+    <string name="licenses_title">Open-source licenses</string>
+    <string name="licenses_intro">Consolation is licensed under the Apache License 2.0 and includes the third-party software below.</string>
+    <string name="licenses_unavailable">The license notices could not be loaded. They are available in THIRD_PARTY_NOTICES.txt in the source repository.</string>
+    <string name="action_back">Back</string>
     <string name="about_build_info_label">Build info (copy for support)</string>
     <string name="about_build_info_clip_label">Consolation build info</string>
     <string name="about_build_info_display">Version: %1$s (Android)\nBuild Type: %2$s\nDate: %3$s\nCommit: %4$s</string>

@@ -1,4 +1,4 @@
-.PHONY: build build-release build-release-unsigned bundle-release test lint clean clean-build clear-config-cache generate-android-build-info generate-android-build-info-manual debug-autostart-on debug-autostart-off patch-libusb ci-pull-request ci-merge-main validate-semver-tag validate-android-signing-secrets validate-google-play-secrets validate-android-release-secrets validate-android-release-secret-material install-android-release-keystore install-google-play-service-account prepare-android-release-version prepare-android-preflight-version android-release-artifacts verify-android-release-artifacts upload-google-play android-publish-release android-release-preflight
+.PHONY: third-party-notices check-third-party-notices build build-release build-release-unsigned bundle-release test lint clean clean-build clear-config-cache generate-android-build-info generate-android-build-info-manual debug-autostart-on debug-autostart-off patch-libusb ci-pull-request ci-merge-main validate-semver-tag validate-android-signing-secrets validate-google-play-secrets validate-android-release-secrets validate-android-release-secret-material install-android-release-keystore install-google-play-service-account prepare-android-release-version prepare-android-preflight-version android-release-artifacts verify-android-release-artifacts upload-google-play android-publish-release android-release-preflight
 
 APP_NAME := Consolation
 APP_VERSION ?= $(shell awk -F= '/^consolation\.build\.version=/{print $$2}' build.properties)
@@ -74,8 +74,22 @@ bundle-release: clean-build build-release
 test: lint
 	cd Consolation && ./gradlew :app:testDebugUnitTest
 
-lint:
+lint: check-third-party-notices
 	cd Consolation && ./gradlew lint
+
+# THIRD_PARTY_NOTICES.txt is assembled from the license files of the vendored
+# components and packaged into the app. Regenerate it after touching any of them.
+third-party-notices:
+	scripts/generate-third-party-notices.sh
+
+# Regenerates into the build directory and compares; nothing in the tree changes.
+check-third-party-notices:
+	@mkdir -p Consolation/build
+	@scripts/generate-third-party-notices.sh Consolation/build/THIRD_PARTY_NOTICES.check
+	@cmp -s Consolation/build/THIRD_PARTY_NOTICES.check THIRD_PARTY_NOTICES.txt || { \
+		echo "error: THIRD_PARTY_NOTICES.txt is out of date; run 'make third-party-notices'" >&2; \
+		exit 1; \
+	}
 
 generate-android-build-info:
 	mkdir -p Consolation/app/src/main/java/org/centennialoss/consolation

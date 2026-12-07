@@ -49,6 +49,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -218,7 +220,7 @@ class MainActivity : ComponentActivity() {
     private var previewAspectRatio by mutableFloatStateOf(16f / 9f)
     private var previewTextureGeneration by mutableIntStateOf(0)
 
-    private enum class ActiveSheet { HELP, ABOUT, SETTINGS, COMPATIBILITY, LOW_FPS, AUDIO_FAILURE }
+    private enum class ActiveSheet { HELP, ABOUT, LICENSES, SETTINGS, COMPATIBILITY, LOW_FPS, AUDIO_FAILURE }
 
     enum class StatsPosition { OFF, BOTTOM_LEFT, BOTTOM_RIGHT }
     private enum class PixelFormatPreference(val prefValue: String, val frameFormat: Int) {
@@ -1838,6 +1840,7 @@ class MainActivity : ComponentActivity() {
                     when (sheet) {
                         ActiveSheet.HELP -> HelpSheet()
                         ActiveSheet.ABOUT -> AboutSheet()
+                        ActiveSheet.LICENSES -> LicensesSheet()
                         ActiveSheet.SETTINGS -> SettingsSheet()
                         ActiveSheet.COMPATIBILITY -> CompatibilitySheet()
                         ActiveSheet.LOW_FPS -> MessageSheet(
@@ -2383,8 +2386,66 @@ class MainActivity : ComponentActivity() {
                 SmallPillButton(getString(R.string.about_privacy_policy_button)) {
                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(PRIVACY_POLICY_URL)))
                 }
+                Spacer(Modifier.width(8.dp))
+                SmallPillButton(getString(R.string.about_licenses_button)) {
+                    activeSheet = ActiveSheet.LICENSES
+                }
                 Spacer(Modifier.weight(1f))
                 CloseButton()
+            }
+        }
+    }
+
+    /**
+     * Third-party license notices (THIRD_PARTY_NOTICES.txt, packaged as an asset). The
+     * text runs to about a thousand lines, so it is shown block by block in a lazy list
+     * rather than in the scrolling column the other sheets use.
+     */
+    @Composable
+    private fun LicensesSheet() {
+        val context = LocalContext.current
+        val blocks = remember { ThirdPartyNotices.load(context) }
+        BoxWithConstraints(contentAlignment = Alignment.Center) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth()
+                    .heightIn(max = maxHeight - 32.dp)
+                    .background(Color(0xFF191919), RoundedCornerShape(28.dp))
+                    .border(1.dp, Color(0x44FFFFFF), RoundedCornerShape(28.dp))
+                    .padding(24.dp),
+            ) {
+                ModalHeader(getString(R.string.licenses_title), iconSize = 48.dp)
+                BodyText(getString(R.string.licenses_intro), Modifier.padding(top = 12.dp))
+                DividerLine()
+                if (blocks.isEmpty()) {
+                    BodyText(getString(R.string.licenses_unavailable))
+                } else {
+                    LazyColumn(modifier = Modifier.weight(1f, fill = false)) {
+                        items(blocks) { block ->
+                            if (block.isHeading) {
+                                SectionTitle(block.text)
+                            } else {
+                                Text(
+                                    text = block.text,
+                                    color = Color(0xB8FFFFFF),
+                                    fontSize = 12.sp,
+                                    lineHeight = 16.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.padding(bottom = 10.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+                DividerLine()
+                ModalActions {
+                    SmallPillButton(getString(R.string.action_back)) {
+                        activeSheet = ActiveSheet.ABOUT
+                    }
+                    Spacer(Modifier.weight(1f))
+                    CloseButton()
+                }
             }
         }
     }

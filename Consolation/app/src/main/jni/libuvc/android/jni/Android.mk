@@ -33,7 +33,8 @@
 #*********************************************************************/
 
 ######################################################################
-# libuvc_static.a (static library with static link to libjpeg, libusb1)
+# libuvc_static.a (linked into libUVCCamera.so; libjpeg-turbo and libusb1
+# stay separate shared libraries, which for LGPL libusb is a requirement)
 ######################################################################
 LOCAL_PATH	:= $(call my-dir)/../..
 include $(CLEAR_VARS)
