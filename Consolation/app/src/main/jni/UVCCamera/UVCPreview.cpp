@@ -1469,25 +1469,42 @@ int UVCPreview::uvc_preview_publish_hook(uvc_frame_t *frame, void *vptr_args) {
 	return 1;
 }
 
-/* Runs on the USB event thread: note how far the frame under assembly has got
- * and let the decode thread follow. */
+/* Fresh bytes a sleeping decode thread is woken for.  Less than this and the
+ * wake-up costs more than the decoding it buys; the bytes are not lost, they
+ * are picked up with the next report or when the image completes. */
+#define STREAM_DECODE_WAKE_BYTES 4096u
+
+/* Runs on the USB event thread, for every payload added to the frame under
+ * assembly: note how far it has got and let the decode thread follow. */
 void UVCPreview::uvc_preview_assembly_hook(const uvc_assembly_event_t *event, void *vptr_args) {
 	UVCPreview *preview = reinterpret_cast<UVCPreview *>(vptr_args);
 	if (UNLIKELY(!preview || !event || !preview->mStreamDecodeEnabled
 			|| !preview->isRunning() || !preview->mjpegFastPathActive()))
 		return;
 
+	LiveAssembly &live = preview->mLive;
+	bool notable;
 	pthread_mutex_lock(&preview->mjpeg_decode_mutex);
 	if (event->type == UVC_ASSEMBLY_PROGRESS) {
-		preview->mLive.gen = event->generation;
-		preview->mLive.data = event->data;
-		preview->mLive.bytes = event->bytes;
-		preview->mLive.complete = event->complete != 0;
+		notable = live.gen != event->generation || event->complete
+			|| event->bytes >= live.wake_bytes;
+		live.gen = event->generation;
+		live.data = event->data;
+		live.bytes = event->bytes;
+		live.complete = event->complete != 0;
 	} else {
-		preview->mLive.discarded_gen = event->generation;
+		live.discarded_gen = event->generation;
+		notable = true;
 	}
-	preview->mLive.dirty = true;
-	pthread_cond_signal(&preview->mjpeg_decode_sync);
+	if (notable) {
+		live.dirty = true;
+		if (live.waiting) {
+			/* One signal per sleep: reports that follow before the decode
+			 * thread has run find it already on its way. */
+			live.waiting = false;
+			pthread_cond_signal(&preview->mjpeg_decode_sync);
+		}
+	}
 	pthread_mutex_unlock(&preview->mjpeg_decode_mutex);
 }
 
@@ -1847,8 +1864,11 @@ bool UVCPreview::waitMjpegWork(uvc_frame_t **final_frame, LiveAssembly *live) {
 	bool have = false;
 	pthread_mutex_lock(&mjpeg_decode_mutex);
 	while (isRunning() && mjpeg_decode_thread_joinable
-			&& mjpeg_decode_frame_ring.empty() && !mLive.dirty)
+			&& mjpeg_decode_frame_ring.empty() && !mLive.dirty) {
+		mLive.waiting = true;
 		pthread_cond_wait(&mjpeg_decode_sync, &mjpeg_decode_mutex);
+	}
+	mLive.waiting = false;
 	if (LIKELY(isRunning() && mjpeg_decode_thread_joinable)) {
 		have = true;
 		if (!mjpeg_decode_frame_ring.empty()) {
@@ -1856,8 +1876,14 @@ bool UVCPreview::waitMjpegWork(uvc_frame_t **final_frame, LiveAssembly *live) {
 			 * is arriving now.  Progress stays flagged for the next round. */
 			*final_frame = mjpeg_decode_frame_ring.dequeue();
 		} else {
+			/* Everything that has arrived so far, however little of it was
+			 * reason enough to be flagged. */
 			*live = mLive;
 			mLive.dirty = false;
+			/* Nothing more to do on a frame that is already decoded, or was
+			 * given up on: only its end or the next frame is of interest. */
+			const bool settled = mStream.gen == mLive.gen && (mStream.done || mStream.dead);
+			mLive.wake_bytes = settled ? SIZE_MAX : mLive.bytes + STREAM_DECODE_WAKE_BYTES;
 		}
 	}
 	pthread_mutex_unlock(&mjpeg_decode_mutex);

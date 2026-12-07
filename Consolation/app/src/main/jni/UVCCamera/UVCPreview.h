@@ -149,7 +149,10 @@ private:
 	 * The USB thread reports assembly progress (guarded by mjpeg_decode_mutex);
 	 * the decode thread follows it with an incremental decoder writing into a
 	 * GPU planar target.  Nothing is shown until the frame is published: a
-	 * frame that is discarded, or carries the error bit, is dropped with it. */
+	 * frame that is discarded, or carries the error bit, is dropped with it.
+	 * Progress is recorded on every report, so a decode thread that is busy
+	 * always picks up the latest count when it next looks; it is only
+	 * signalled when it is asleep and there is enough new to work on. */
 	volatile bool mStreamDecodeEnabled;
 	struct LiveAssembly {
 		uint32_t gen;			/**< generation of the latest progress report */
@@ -157,7 +160,9 @@ private:
 		size_t bytes;
 		bool complete;
 		uint32_t discarded_gen;	/**< latest generation reported discarded */
-		bool dirty;				/**< changed since the decode thread looked */
+		bool dirty;				/**< enough has changed to be worth the decode thread's attention */
+		bool waiting;			/**< the decode thread is asleep, waiting to be signalled */
+		size_t wake_bytes;		/**< byte count at which more progress becomes worth attention */
 	} mLive;
 	struct StreamDecode {
 		uvc_mjpeg_stream_decoder_t *dec;

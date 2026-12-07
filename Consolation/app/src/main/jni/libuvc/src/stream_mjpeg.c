@@ -183,16 +183,21 @@ int _uvc_mjpeg_note_payload_append(uvc_stream_handle_t *strmh) {
 	return 0;
 }
 
+void _uvc_mjpeg_note_partial_append(uvc_stream_handle_t *strmh) {
+	if (!strmh || strmh->frame_format != UVC_FRAME_FORMAT_MJPEG || strmh->got_bytes < 2)
+		return;
+
+	_uvc_mjpeg_scan_advance(strmh);
+	_uvc_asm_report(strmh, 0);
+}
+
 /*
  * Assembly progress.  A listener (a decoder working ahead of the frame's
- * arrival) is told when enough new bytes are in place to be worth a wake-up,
- * and always when the end-of-image marker lands.  The step tracks the size of
- * recent frames so a frame costs the listener a handful of wake-ups whatever
- * the bitrate.
+ * arrival) is told every time bytes are added to the frame, and when the
+ * end-of-image marker lands.  Nothing is batched here: only the listener
+ * knows whether its reader is idle and so whether a wake-up is worth it, and
+ * a reader that looks for itself always finds the latest count.
  */
-#define UVC_ASM_REPORT_MIN_STEP (32u * 1024u)
-#define UVC_ASM_REPORTS_PER_FRAME 8u
-
 void _uvc_asm_report(uvc_stream_handle_t *strmh, int complete) {
 	uvc_assembly_event_t ev;
 
@@ -206,16 +211,9 @@ void _uvc_asm_report(uvc_stream_handle_t *strmh, int complete) {
 			strmh->asm_gen = 1;	/* 0 means "no generation" */
 	}
 
-	if (!complete
-			&& strmh->got_bytes - strmh->asm_reported_bytes < strmh->asm_report_step)
-		return;
-
+	if (!complete && strmh->got_bytes == strmh->asm_reported_bytes)
+		return;	/* nothing new since the last report */
 	strmh->asm_reported_bytes = strmh->got_bytes;
-	if (complete) {
-		size_t step = strmh->got_bytes / UVC_ASM_REPORTS_PER_FRAME;
-		strmh->asm_report_step = step > UVC_ASM_REPORT_MIN_STEP
-			? step : UVC_ASM_REPORT_MIN_STEP;
-	}
 
 	ev.type = UVC_ASSEMBLY_PROGRESS;
 	ev.generation = strmh->asm_gen;
