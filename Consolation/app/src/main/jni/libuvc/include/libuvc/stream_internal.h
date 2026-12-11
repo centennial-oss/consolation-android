@@ -14,6 +14,9 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason);
 int _uvc_mjpeg_payload_has_markers(uvc_stream_handle_t *strmh);
 /* Returns 1 when the MJPEG frame under assembly now ends with EOI (FFD9). */
 int _uvc_mjpeg_note_payload_append(uvc_stream_handle_t *strmh);
+/* Bytes were appended but more of the same payload is still to come: advance
+ * the marker scan and report progress, without the end-of-image check. */
+void _uvc_mjpeg_note_partial_append(uvc_stream_handle_t *strmh);
 /* EOI seen: publish the assembled MJPEG frame now when its UVC status is
  * final (EOF in this payload's header); otherwise hold it until EOF, an FID
  * flip or the next SOI.  Call right after a successful append that returned 1. */
@@ -36,8 +39,13 @@ void _uvc_diag_mjpeg_log_stream_start(const uvc_stream_ctrl_t *ctrl,
 		const uvc_frame_desc_t *frame_desc);
 void _uvc_diag_iso_frame_reset(uvc_stream_handle_t *strmh);
 
-void _uvc_process_payload_bulk(uvc_stream_handle_t *strmh,
-		const uint8_t *payload, size_t payload_len);
+/* One completed bulk transfer: `len` bytes received into a buffer of
+ * `capacity` bytes.  A payload may span several transfers. */
+void _uvc_process_bulk_transfer(uvc_stream_handle_t *strmh,
+		const uint8_t *buf, size_t len, size_t capacity);
+/* A bulk transfer ended without completing (error, stall, ...). */
+void _uvc_bulk_transfer_failed(uvc_stream_handle_t *strmh,
+		const struct libusb_transfer *transfer);
 void _uvc_process_payload_iso(uvc_stream_handle_t *strmh,
 		struct libusb_transfer *transfer);
 
@@ -57,6 +65,7 @@ uvc_error_t _uvc_stream_setup_iso_transfers(uvc_stream_handle_t *strmh,
 		float bandwidth_factor);
 
 uvc_error_t _uvc_stream_setup_bulk_transfers(uvc_stream_handle_t *strmh,
+		const struct libusb_interface *interface,
 		uvc_format_desc_t *format_desc);
 
 #endif /* LIBUVC_STREAM_INTERNAL_H */

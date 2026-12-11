@@ -1049,8 +1049,9 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		}
 		_uvc_diag_first_xfer_completed(strmh, transfer);
 		_uvc_stream_try_acquire_outbuf(strmh);
-		/* Bulk mode: one payload per URB */
-		_uvc_process_payload_bulk(strmh, transfer->buffer, transfer->actual_length);
+		/* Bulk mode: a payload is one transfer or a run of them. */
+		_uvc_process_bulk_transfer(strmh, transfer->buffer,
+			(size_t)transfer->actual_length, (size_t)transfer->length);
 	    break;
 	case LIBUSB_TRANSFER_NO_DEVICE:
 		/* The device is gone.  Clearing `running` stops resubmission and lets
@@ -1119,6 +1120,10 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		UVC_DEBUG("retrying transfer, status = %d", transfer->status);
 		break;
 	}
+
+	/* Only bulk transfers get here with a status other than completed. */
+	if (UNLIKELY(transfer->status != LIBUSB_TRANSFER_COMPLETED))
+		_uvc_bulk_transfer_failed(strmh, transfer);
 
 	if (LIKELY(strmh->running && resubmit)) {
 		if (UNLIKELY(libusb_submit_transfer(transfer) != LIBUSB_SUCCESS))
@@ -1593,7 +1598,8 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
 	strmh->consumed_valid = 0;
 	strmh->asm_open = 0;
 	strmh->asm_reported_bytes = 0;
-	strmh->asm_report_step = 32u * 1024u;
+	strmh->bulk_payload_open = 0;
+	strmh->bulk_payload_bytes = 0;
 
 	frame_desc = uvc_find_frame_desc_stream(strmh, ctrl->bFormatIndex, ctrl->bFrameIndex);
 	if (UNLIKELY(!frame_desc)) {
@@ -1648,7 +1654,7 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
 		if (UNLIKELY(ret))
 			goto fail;
 	} else {
-		ret = _uvc_stream_setup_bulk_transfers(strmh, format_desc);
+		ret = _uvc_stream_setup_bulk_transfers(strmh, interface, format_desc);
 		if (UNLIKELY(ret))
 			goto fail;
 	}

@@ -379,7 +379,15 @@ struct uvc_stream_handle {
   uint32_t asm_gen, hold_asm_gen;
   uint8_t asm_open;
   size_t asm_reported_bytes;
-  size_t asm_report_step;
+  /* Bulk payload reassembly (stream_bulk.c).  A payload may span several
+   * transfers; these describe the one currently crossing the endpoint. */
+  size_t bulk_max_payload;	/* a payload ends on reaching this; 0 = not known */
+  size_t bulk_payload_bytes;	/* received so far, header included */
+  uint8_t bulk_payload_open;	/* header taken, more of it may follow */
+  uint8_t bulk_payload_skip;	/* the rest of it is not wanted */
+  uint8_t bulk_payload_bfh;	/* bmHeaderInfo from its header */
+  uint8_t bulk_payload_has_data;	/* it carried image bytes */
+  uint8_t bulk_payload_overflow;	/* it did not fit the frame buffer */
   const char *mjpeg_eoi_pending_reason;
   size_t size_buf;	// XXX add for boundary check
   uint8_t *outbuf, *holdbuf;

@@ -536,6 +536,14 @@ void UVCGpuPreviewRenderer::resetSurface()
 		impl->destroySurface();
 }
 
+void UVCGpuPreviewRenderer::releaseThread()
+{
+	/* A context can be current on one thread only; render() makes it current
+	 * on whichever thread calls it, which fails while another still holds it. */
+	if (impl && impl->display != EGL_NO_DISPLAY)
+		eglMakeCurrent(impl->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
+
 void UVCGpuPreviewRenderer::shutdown()
 {
 	if (!impl)

@@ -149,7 +149,10 @@ private:
 	 * The USB thread reports assembly progress (guarded by mjpeg_decode_mutex);
 	 * the decode thread follows it with an incremental decoder writing into a
 	 * GPU planar target.  Nothing is shown until the frame is published: a
-	 * frame that is discarded, or carries the error bit, is dropped with it. */
+	 * frame that is discarded, or carries the error bit, is dropped with it.
+	 * Progress is recorded on every report, so a decode thread that is busy
+	 * always picks up the latest count when it next looks; it is only
+	 * signalled when it is asleep and there is enough new to work on. */
 	volatile bool mStreamDecodeEnabled;
 	struct LiveAssembly {
 		uint32_t gen;			/**< generation of the latest progress report */
@@ -157,7 +160,10 @@ private:
 		size_t bytes;
 		bool complete;
 		uint32_t discarded_gen;	/**< latest generation reported discarded */
-		bool dirty;				/**< changed since the decode thread looked */
+		bool dirty;				/**< enough has changed to be worth the decode thread's attention */
+		bool waiting;			/**< the decode thread is asleep, waiting to be signalled */
+		uint64_t gen_start_ns;	/**< when `gen`'s first bytes were reported */
+		size_t wake_bytes;		/**< byte count at which more progress becomes worth attention */
 	} mLive;
 	struct StreamDecode {
 		uvc_mjpeg_stream_decoder_t *dec;
@@ -171,6 +177,7 @@ private:
 		uint32_t widths[3], heights[3];
 		int subsamp;
 		uint64_t work_ns;		/**< decode time spent on this generation so far */
+		size_t fed;				/**< bytes the decoder has been shown so far */
 		uint32_t failures;		/**< consecutive frames the whole-frame path had to redo */
 	} mStream;
 	bool waitMjpegWork(uvc_frame_t **final_frame, LiveAssembly *live);
@@ -193,6 +200,26 @@ private:
 	 * is on (saves the ring hand-off; costs the decode/render overlap). */
 	void presentPlanarFrame(uvc_frame_t *frame);
 	volatile bool mMergedRender;
+	/* ---- Which thread renders (decode thread only) ----
+	 * Rendering on the decode thread saves a thread hand-off per frame, but
+	 * while it renders it is not decoding.  That is free as long as the next
+	 * frame has not started to arrive, or the decoder has the slack to catch
+	 * up; otherwise the next frame is ready later by the time lost.  That
+	 * loss is measured per frame, and when it is worth more than the hand-off
+	 * the rendering moves to the preview thread for the rest of the stream. */
+	struct RenderPlacement {
+		bool pinned;			/**< fixed by debug.consolation.merged_render */
+		uint32_t overlap_gen;	/**< frame that began arriving before its predecessor's render ended */
+		uint64_t overlap_ns;	/**< how long that render kept the decode thread from it */
+		uint64_t lost_ns;		/**< this window: latency the renders cost */
+		uint32_t frames;		/**< this window: frames counted */
+	} mPlacement;
+	/** Render `frame` here or hand it to the preview thread. */
+	void deliverPlanarFrame(uvc_frame_t *frame);
+	/** A frame finished decoding `tail_ns` after it was published, with
+	 * `tail_bytes` still undecoded at that point: account for how much of
+	 * that the previous frame's render caused. */
+	void notePlacementCost(const uvc_frame_t *frame, uint64_t tail_ns, size_t tail_bytes);
 	int previewFormat;
 	size_t previewBytes;
 //

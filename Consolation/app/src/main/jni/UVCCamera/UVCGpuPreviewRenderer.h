@@ -21,6 +21,9 @@ public:
 	/** Re-read the surface size on the next draw (the window may have resized). */
 	void invalidateSurfaceSize();
 	void resetSurface();
+	/** The calling thread stops rendering: let go of the GL context so that
+	 * another thread's next render() can take it.  Same lock as render(). */
+	void releaseThread();
 	void shutdown();
 
 private:

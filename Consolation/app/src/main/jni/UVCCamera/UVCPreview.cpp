@@ -348,6 +348,7 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
 	mGpuPlanarNext = 0;
 	mGpuPlanarRenderFailures = 0;
 	mMergedRender = true;
+	memset(&mPlacement, 0, sizeof(mPlacement));
 	mUsbThreadTid.store(0, std::memory_order_relaxed);
 	mStreamDecodeEnabled = false;
 	memset(&mLive, 0, sizeof(mLive));
@@ -621,10 +622,7 @@ void UVCPreview::emitGpuPlanarFrame(uvc_frame_t *out, const uvc_frame_t *frame,
 		out->yuv_hardware_buffers[i] = widths[i] ? g->ahb[i] : NULL;
 		out->yuv_hardware_buffer_ids[i] = widths[i] ? g->ids[i] : 0;
 	}
-	if (mMergedRender)
-		presentPlanarFrame(out);
-	else
-		addPreviewFrame(out);
+	deliverPlanarFrame(out);
 }
 
 uvc_frame_t *UVCPreview::mjpeg_header_get() {
@@ -1469,25 +1467,44 @@ int UVCPreview::uvc_preview_publish_hook(uvc_frame_t *frame, void *vptr_args) {
 	return 1;
 }
 
-/* Runs on the USB event thread: note how far the frame under assembly has got
- * and let the decode thread follow. */
+/* Fresh bytes a sleeping decode thread is woken for.  Less than this and the
+ * wake-up costs more than the decoding it buys; the bytes are not lost, they
+ * are picked up with the next report or when the image completes. */
+#define STREAM_DECODE_WAKE_BYTES 4096u
+
+/* Runs on the USB event thread, for every payload added to the frame under
+ * assembly: note how far it has got and let the decode thread follow. */
 void UVCPreview::uvc_preview_assembly_hook(const uvc_assembly_event_t *event, void *vptr_args) {
 	UVCPreview *preview = reinterpret_cast<UVCPreview *>(vptr_args);
 	if (UNLIKELY(!preview || !event || !preview->mStreamDecodeEnabled
 			|| !preview->isRunning() || !preview->mjpegFastPathActive()))
 		return;
 
+	LiveAssembly &live = preview->mLive;
+	bool notable;
 	pthread_mutex_lock(&preview->mjpeg_decode_mutex);
 	if (event->type == UVC_ASSEMBLY_PROGRESS) {
-		preview->mLive.gen = event->generation;
-		preview->mLive.data = event->data;
-		preview->mLive.bytes = event->bytes;
-		preview->mLive.complete = event->complete != 0;
+		notable = live.gen != event->generation || event->complete
+			|| event->bytes >= live.wake_bytes;
+		if (live.gen != event->generation)
+			live.gen_start_ns = processing_now_ns();
+		live.gen = event->generation;
+		live.data = event->data;
+		live.bytes = event->bytes;
+		live.complete = event->complete != 0;
 	} else {
-		preview->mLive.discarded_gen = event->generation;
+		live.discarded_gen = event->generation;
+		notable = true;
 	}
-	preview->mLive.dirty = true;
-	pthread_cond_signal(&preview->mjpeg_decode_sync);
+	if (notable) {
+		live.dirty = true;
+		if (live.waiting) {
+			/* One signal per sleep: reports that follow before the decode
+			 * thread has run find it already on its way. */
+			live.waiting = false;
+			pthread_cond_signal(&preview->mjpeg_decode_sync);
+		}
+	}
 	pthread_mutex_unlock(&preview->mjpeg_decode_mutex);
 }
 
@@ -1726,16 +1743,19 @@ void *UVCPreview::mjpeg_decode_thread_func(void *vptr_args) {
 
 void UVCPreview::do_mjpeg_decode() {
 	{
-		/* Merged decode+render is chosen once per stream: the EGL context can be
-		 * current on only one thread, so it cannot move between the decode and
-		 * preview threads while running.  A/B: setprop debug.consolation.merged_render 0
-		 * then restart the preview. */
+		/* The decode thread renders its own frames until that is measured to
+		 * cost latency (see RenderPlacement).  To pin one way or the other:
+		 * setprop debug.consolation.merged_render 0|1, then restart the preview. */
 		char mv[PROP_VALUE_MAX] = {};
+		memset(&mPlacement, 0, sizeof(mPlacement));
 		mMergedRender = true;
-		if (__system_property_get("debug.consolation.merged_render", mv) > 0 && mv[0] == '0')
-			mMergedRender = false;
-		LOGI("merged-render: %s (decode thread %s the planar frame)",
-			mMergedRender ? "on" : "off", mMergedRender ? "renders" : "hands off");
+		if (__system_property_get("debug.consolation.merged_render", mv) > 0 && mv[0]) {
+			mPlacement.pinned = true;
+			mMergedRender = mv[0] != '0';
+		}
+		LOGI("merged-render: %s%s (decode thread %s the planar frame)",
+			mMergedRender ? "on" : "off", mPlacement.pinned ? ", pinned" : ", automatic",
+			mMergedRender ? "renders" : "hands off");
 	}
 	mStream.dec = mStreamDecodeEnabled ? uvc_mjpeg_stream_decoder_create() : NULL;
 	if (mStreamDecodeEnabled && !mStream.dec) {
@@ -1822,10 +1842,7 @@ void UVCPreview::decodeWholeMjpegFrame(uvc_frame_t *frame) {
 			decoded->integrity_sample_hash =
 				uvc_frame_sample_hash(decoded->data, decoded->actual_bytes);
 #endif
-			if (mMergedRender)
-				presentPlanarFrame(decoded);
-			else
-				addPreviewFrame(decoded);
+			deliverPlanarFrame(decoded);
 			decoded = NULL;
 		} else {
 			/* Corrupt or undecodable frame: not shown, last good frame stays.
@@ -1847,8 +1864,11 @@ bool UVCPreview::waitMjpegWork(uvc_frame_t **final_frame, LiveAssembly *live) {
 	bool have = false;
 	pthread_mutex_lock(&mjpeg_decode_mutex);
 	while (isRunning() && mjpeg_decode_thread_joinable
-			&& mjpeg_decode_frame_ring.empty() && !mLive.dirty)
+			&& mjpeg_decode_frame_ring.empty() && !mLive.dirty) {
+		mLive.waiting = true;
 		pthread_cond_wait(&mjpeg_decode_sync, &mjpeg_decode_mutex);
+	}
+	mLive.waiting = false;
 	if (LIKELY(isRunning() && mjpeg_decode_thread_joinable)) {
 		have = true;
 		if (!mjpeg_decode_frame_ring.empty()) {
@@ -1856,8 +1876,14 @@ bool UVCPreview::waitMjpegWork(uvc_frame_t **final_frame, LiveAssembly *live) {
 			 * is arriving now.  Progress stays flagged for the next round. */
 			*final_frame = mjpeg_decode_frame_ring.dequeue();
 		} else {
+			/* Everything that has arrived so far, however little of it was
+			 * reason enough to be flagged. */
 			*live = mLive;
 			mLive.dirty = false;
+			/* Nothing more to do on a frame that is already decoded, or was
+			 * given up on: only its end or the next frame is of interest. */
+			const bool settled = mStream.gen == mLive.gen && (mStream.done || mStream.dead);
+			mLive.wake_bytes = settled ? SIZE_MAX : mLive.bytes + STREAM_DECODE_WAKE_BYTES;
 		}
 	}
 	pthread_mutex_unlock(&mjpeg_decode_mutex);
@@ -1982,12 +2008,14 @@ void UVCPreview::streamDecodeFollow(const LiveAssembly &live) {
 		mStream.data = live.data;
 		mStream.dead = false;
 		mStream.work_ns = 0;
+		mStream.fed = 0;
 		uvc_mjpeg_stream_begin(mStream.dec, live.data, (uint32_t)frameWidth,
 			(uint32_t)frameHeight);
 		mStream.active = true;
 	}
 	if (mStream.dead || mStream.done)
 		return;
+	mStream.fed = live.bytes;
 	streamDecodeAdvance(live.bytes, live.complete);
 }
 
@@ -2015,8 +2043,15 @@ bool UVCPreview::streamDecodeComplete(uvc_frame_t *frame) {
 		return false;
 	}
 
-	if (!mStream.done)
+	/* What was left to decode once the whole frame was in, and how long it took. */
+	uint64_t tail_ns = 0;
+	size_t tail_bytes = 0;
+	if (!mStream.done) {
+		const uint64_t t_tail = processing_now_ns();
+		tail_bytes = frame->actual_bytes > mStream.fed ? frame->actual_bytes - mStream.fed : 0;
 		streamDecodeAdvance(frame->actual_bytes, true);
+		tail_ns = processing_now_ns() - t_tail;
+	}
 	if (!mStream.done) {
 		/* The incremental decode did not get there.  The whole-frame path
 		 * redoes it; if that keeps happening the fault is on this side. */
@@ -2041,8 +2076,77 @@ bool UVCPreview::streamDecodeComplete(uvc_frame_t *frame) {
 		gpu_planar_put(out, -1);
 		return true;
 	}
+	notePlacementCost(frame, tail_ns, tail_bytes);
 	emitGpuPlanarFrame(out, frame, mStream.widths, mStream.heights, mStream.subsamp);
 	return true;
+}
+
+/* A decoder that is keeping up still has this much left when a frame is
+ * published: the last transfer's worth, which arrived with the end of the
+ * image.  Only what is left beyond it counts as being behind. */
+#define PLACEMENT_TAIL_ALLOWANCE (40u * 1024u)
+#define PLACEMENT_WINDOW_FRAMES 120u
+/* Average loss per frame at which rendering leaves the decode thread.  The
+ * hand-off it buys costs a thread wake-up per frame, well under this. */
+#define PLACEMENT_SWITCH_NS 300000ull
+
+void UVCPreview::deliverPlanarFrame(uvc_frame_t *frame) {
+	if (!mMergedRender) {
+		addPreviewFrame(frame);
+		return;
+	}
+	const uint64_t t_begin = processing_now_ns();
+	presentPlanarFrame(frame);
+	if (mPlacement.pinned)
+		return;
+	const uint64_t t_end = processing_now_ns();
+
+	/* Had the next frame begun to arrive before that finished?  From then
+	 * on this thread should have been decoding it. */
+	pthread_mutex_lock(&mjpeg_decode_mutex);
+	const uint32_t next_gen = mLive.gen;
+	const uint64_t next_start_ns = mLive.gen_start_ns;
+	pthread_mutex_unlock(&mjpeg_decode_mutex);
+	mPlacement.overlap_gen = 0;
+	if (next_gen && next_gen != mStream.gen && next_start_ns && next_start_ns < t_end) {
+		mPlacement.overlap_gen = next_gen;
+		mPlacement.overlap_ns = t_end - (next_start_ns > t_begin ? next_start_ns : t_begin);
+	}
+}
+
+void UVCPreview::notePlacementCost(const uvc_frame_t *frame, uint64_t tail_ns, size_t tail_bytes) {
+	if (!mMergedRender || mPlacement.pinned)
+		return;
+
+	/* The frame was late by the decoding it was behind on.  Rendering its
+	 * predecessor can only account for as much of that as the render kept
+	 * this thread from it; the rest it would have been behind by anyway. */
+	if (mPlacement.overlap_gen && mPlacement.overlap_gen == frame->assembly_generation
+			&& tail_bytes > PLACEMENT_TAIL_ALLOWANCE) {
+		const uint64_t behind_ns =
+			tail_ns * (tail_bytes - PLACEMENT_TAIL_ALLOWANCE) / tail_bytes;
+		mPlacement.lost_ns += behind_ns < mPlacement.overlap_ns
+			? behind_ns : mPlacement.overlap_ns;
+	}
+	mPlacement.overlap_gen = 0;
+	if (++mPlacement.frames < PLACEMENT_WINDOW_FRAMES)
+		return;
+
+	const uint64_t avg_ns = mPlacement.lost_ns / PLACEMENT_WINDOW_FRAMES;
+	mPlacement.frames = 0;
+	mPlacement.lost_ns = 0;
+	if (avg_ns < PLACEMENT_SWITCH_NS)
+		return;
+
+	/* The GL context has to change threads with the work. */
+	pthread_mutex_lock(&preview_mutex);
+	if (mGpuPreviewRenderer)
+		mGpuPreviewRenderer->releaseThread();
+	pthread_mutex_unlock(&preview_mutex);
+	mMergedRender = false;
+	LOGI("merged-render: off, rendering was delaying decode by %llu us a frame; "
+		"the preview thread renders from here on",
+		(unsigned long long)(avg_ns / 1000));
 }
 
 /*

@@ -648,6 +648,10 @@ enum uvc_assembly_event_type {
 
 /** Progress of the (MJPEG) frame currently being assembled.
  *
+ * Reported every time bytes are added to the frame, which on isochronous
+ * streams is once per packet: keep the callback to a few stores.  Whether a
+ * report is worth waking a reader for is the listener's call.
+ *
  * data[0 .. bytes) is stable and may be read from any thread until the frame
  * of this generation is published or discarded; bytes past that are still
  * being written.  A reader that is still going when the generation changes

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
@@ -176,6 +177,8 @@ class UsbCaptureAudioLoop(
             return false
         }
 
+        val growStepFrames = shrinkTrackBufferForLowLatency(track, sampleRate)
+
         audioRecord = inputCapture
         audioTrack = track
         val queue = PcmChunkQueue(queueDepth)
@@ -186,7 +189,10 @@ class UsbCaptureAudioLoop(
         pcmQueue = queue
         running.set(true)
 
-        playThread = Thread({ playLoop(track, queue, pcmBufferPool) }, "usb-cap-audio-play").also {
+        playThread = Thread(
+            { playLoop(track, queue, pcmBufferPool, growStepFrames) },
+            "usb-cap-audio-play",
+        ).also {
             it.start()
         }
         recordThread = Thread(
@@ -245,6 +251,58 @@ class UsbCaptureAudioLoop(
         audioTrack?.let { applyVolumeToTrack(it) }
     }
 
+    /**
+     * A streaming AudioTrack does not start until its buffer has filled once, and with blocking
+     * writes fed at the playback rate it then stays that full for the whole session. So the
+     * buffer size is a constant audio delay. Keep the large capacity (headroom for
+     * [growTrackBufferAfterUnderruns]) but shrink the level actually used to a couple of mixer
+     * bursts.
+     *
+     * @return frames to grow by when playback keeps underrunning.
+     */
+    private fun shrinkTrackBufferForLowLatency(track: AudioTrack, sampleRate: Int): Int {
+        val capacityFrames = track.bufferCapacityInFrames
+        val mixerRate = audioManager.getProperty("android.media.property.OUTPUT_SAMPLE_RATE")
+            ?.toIntOrNull()?.takeIf { it > 0 } ?: sampleRate
+        val mixerBurst = audioManager.getProperty("android.media.property.OUTPUT_FRAMES_PER_BUFFER")
+            ?.toIntOrNull()?.takeIf { it > 0 }
+        val burstFrames = mixerBurst
+            ?.let { ((it.toLong() * sampleRate) / mixerRate).toInt() }
+            ?: (sampleRate / CHUNKS_PER_SECOND)
+        val floorFrames = (sampleRate * TRACK_TARGET_BUFFER_MS) / 1000
+        val targetFrames = maxOf(burstFrames * 2, floorFrames).coerceAtMost(capacityFrames)
+        val appliedFrames = runCatching { track.setBufferSizeInFrames(targetFrames) }
+            .getOrDefault(AudioTrack.ERROR)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Start playing as soon as one capture chunk has landed instead of a full buffer.
+            val threshold = (sampleRate / CHUNKS_PER_SECOND)
+                .coerceAtMost(track.bufferSizeInFrames)
+                .coerceAtLeast(1)
+            runCatching { track.setStartThresholdInFrames(threshold) }
+        }
+        Log.i(
+            logTag,
+            "usb_cap_audio_latency track buffer capacityFrames=$capacityFrames " +
+                "targetFrames=$targetFrames appliedFrames=$appliedFrames " +
+                "effectiveFrames=${track.bufferSizeInFrames} burstFrames=$burstFrames",
+        )
+        return burstFrames.coerceAtLeast(1)
+    }
+
+    /** Trades a little latency for stability when the small buffer keeps running dry. */
+    private fun growTrackBufferAfterUnderruns(track: AudioTrack, growStepFrames: Int) {
+        val current = track.bufferSizeInFrames
+        val capacity = track.bufferCapacityInFrames
+        if (current >= capacity) return
+        val wanted = (current + growStepFrames).coerceAtMost(capacity)
+        val applied = runCatching { track.setBufferSizeInFrames(wanted) }.getOrDefault(AudioTrack.ERROR)
+        Log.i(
+            logTag,
+            "usb_cap_audio_latency repeated underruns; track buffer $current -> $applied frames " +
+                "(capacity=$capacity)",
+        )
+    }
+
     private fun applyVolumeToTrack(track: AudioTrack) {
         runCatching { track.setVolume(volumeLinear) }
     }
@@ -256,6 +314,7 @@ class UsbCaptureAudioLoop(
         chunkBytes: Int,
     ) {
         try {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             inputCapture.startRecording()
             Log.i(
                 routeLogTag,
@@ -288,9 +347,20 @@ class UsbCaptureAudioLoop(
                     recyclePcmBuffer(pcmBufferPool, chunk)
                     break
                 }
+                if (queue.isFull) {
+                    // Playback is not keeping up (clock drift or a stall). Dropping only the
+                    // oldest chunk would leave the queue permanently full, i.e. a standing
+                    // delay of the whole queue; flush it so audio snaps back to live.
+                    var dropped = 0
+                    while (true) {
+                        val stale = queue.pollNow() ?: break
+                        recyclePcmBuffer(pcmBufferPool, stale)
+                        dropped++
+                    }
+                    Log.v(logTag, "Audio queue full; flushed $dropped chunks to maintain sync.")
+                }
                 queue.offerDroppingOldest(chunk)?.let {
                     recyclePcmBuffer(pcmBufferPool, it)
-                    Log.v(logTag, "Audio queue full; dropped oldest chunk to maintain sync.")
                 }
             }
         } catch (e: Exception) {
@@ -305,8 +375,13 @@ class UsbCaptureAudioLoop(
         track: AudioTrack,
         queue: PcmChunkQueue,
         pcmBufferPool: ArrayBlockingQueue<PcmChunk>,
+        growStepFrames: Int,
     ) {
         try {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            var lastUnderruns = track.underrunCount
+            var windowUnderruns = 0
+            var windowStartMs = SystemClock.elapsedRealtime()
             while (true) {
                 val chunk = try {
                     queue.poll(POLL_TIMEOUT_MS)
@@ -332,6 +407,19 @@ class UsbCaptureAudioLoop(
                     }
                 } finally {
                     recyclePcmBuffer(pcmBufferPool, chunk)
+                }
+                // An isolated underrun is just clock drift between the capture device and the
+                // speaker; several in one window mean the buffer is too small for this device.
+                val underruns = track.underrunCount
+                windowUnderruns += (underruns - lastUnderruns).coerceAtLeast(0)
+                lastUnderruns = underruns
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - windowStartMs >= UNDERRUN_WINDOW_MS) {
+                    if (windowUnderruns >= UNDERRUNS_PER_WINDOW_TO_GROW) {
+                        growTrackBufferAfterUnderruns(track, growStepFrames)
+                    }
+                    windowUnderruns = 0
+                    windowStartMs = nowMs
                 }
             }
         } catch (e: Exception) {
@@ -370,6 +458,9 @@ class UsbCaptureAudioLoop(
 
         val isEmpty: Boolean
             get() = synchronized(lock) { chunks.isEmpty() }
+
+        val isFull: Boolean
+            get() = synchronized(lock) { chunks.size >= capacity }
 
         fun offerDroppingOldest(chunk: PcmChunk): PcmChunk? =
             synchronized(lock) {
@@ -499,5 +590,8 @@ class UsbCaptureAudioLoop(
         private const val POLL_TIMEOUT_MS: Long = 60L
         private const val JOIN_TIMEOUT_MS: Long = 2500L
         private const val DEFAULT_QUEUE_DEPTH: Int = 4
+        private const val TRACK_TARGET_BUFFER_MS: Int = 20
+        private const val UNDERRUN_WINDOW_MS: Long = 5_000L
+        private const val UNDERRUNS_PER_WINDOW_TO_GROW: Int = 3
     }
 }
