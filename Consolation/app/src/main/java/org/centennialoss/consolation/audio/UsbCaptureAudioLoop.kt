@@ -12,6 +12,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import androidx.core.content.ContextCompat
@@ -41,6 +42,10 @@ class UsbCaptureAudioLoop(
     private var pcmQueue: PcmChunkQueue? = null
 
     private var volumeLinear: Float = 1f
+
+    /** Written by the record thread, only read for the periodic diagnostics line. */
+    @Volatile
+    private var captureBacklogMs: Long = -1L
 
     /**
      * Starts capture/playback for [usbDevice]. Returns false if [Manifest.permission.RECORD_AUDIO]
@@ -190,13 +195,22 @@ class UsbCaptureAudioLoop(
         running.set(true)
 
         playThread = Thread(
-            { playLoop(track, queue, pcmBufferPool, growStepFrames) },
+            {
+                playLoop(
+                    track,
+                    queue,
+                    pcmBufferPool,
+                    growStepFrames,
+                    sampleRate,
+                    channelCount * BYTES_PER_SAMPLE,
+                )
+            },
             "usb-cap-audio-play",
         ).also {
             it.start()
         }
         recordThread = Thread(
-            { recordLoop(inputCapture, queue, pcmBufferPool, chunkBytes) },
+            { recordLoop(inputCapture, queue, pcmBufferPool, chunkBytes, sampleRate, bytesPerFrameIn) },
             "usb-cap-audio-rec",
         ).also { it.start() }
 
@@ -255,7 +269,7 @@ class UsbCaptureAudioLoop(
      * A streaming AudioTrack does not start until its buffer has filled once, and with blocking
      * writes fed at the playback rate it then stays that full for the whole session. So the
      * buffer size is a constant audio delay. Keep the large capacity (headroom for
-     * [growTrackBufferAfterUnderruns]) but shrink the level actually used to a couple of mixer
+     * [TrackBufferTuner]) but shrink the level actually used to a couple of mixer
      * bursts.
      *
      * @return frames to grow by when playback keeps underrunning.
@@ -289,20 +303,6 @@ class UsbCaptureAudioLoop(
         return burstFrames.coerceAtLeast(1)
     }
 
-    /** Trades a little latency for stability when the small buffer keeps running dry. */
-    private fun growTrackBufferAfterUnderruns(track: AudioTrack, growStepFrames: Int) {
-        val current = track.bufferSizeInFrames
-        val capacity = track.bufferCapacityInFrames
-        if (current >= capacity) return
-        val wanted = (current + growStepFrames).coerceAtMost(capacity)
-        val applied = runCatching { track.setBufferSizeInFrames(wanted) }.getOrDefault(AudioTrack.ERROR)
-        Log.i(
-            logTag,
-            "usb_cap_audio_latency repeated underruns; track buffer $current -> $applied frames " +
-                "(capacity=$capacity)",
-        )
-    }
-
     private fun applyVolumeToTrack(track: AudioTrack) {
         runCatching { track.setVolume(volumeLinear) }
     }
@@ -312,9 +312,14 @@ class UsbCaptureAudioLoop(
         queue: PcmChunkQueue,
         pcmBufferPool: ArrayBlockingQueue<PcmChunk>,
         chunkBytes: Int,
+        sampleRate: Int,
+        bytesPerFrame: Int,
     ) {
         try {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            val timestamp = AudioTimestamp()
+            var framesRead = 0L
+            var lastBacklogCheckMs = SystemClock.elapsedRealtime()
             inputCapture.startRecording()
             Log.i(
                 routeLogTag,
@@ -343,6 +348,13 @@ class UsbCaptureAudioLoop(
                     filled += n
                 }
                 chunk.sizeBytes = filled
+                framesRead += filled / bytesPerFrame
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastBacklogCheckMs >= CAPTURE_BACKLOG_CHECK_MS) {
+                    lastBacklogCheckMs = nowMs
+                    captureBacklogMs =
+                        measureCaptureBacklogMs(inputCapture, timestamp, framesRead, sampleRate)
+                }
                 if (!running.get()) {
                     recyclePcmBuffer(pcmBufferPool, chunk)
                     break
@@ -376,12 +388,25 @@ class UsbCaptureAudioLoop(
         queue: PcmChunkQueue,
         pcmBufferPool: ArrayBlockingQueue<PcmChunk>,
         growStepFrames: Int,
+        sampleRate: Int,
+        bytesPerFrame: Int,
     ) {
         try {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
-            var lastUnderruns = track.underrunCount
-            var windowUnderruns = 0
-            var windowStartMs = SystemClock.elapsedRealtime()
+            val tuner = TrackBufferTuner(
+                track,
+                growStepFrames,
+                maxExtraFrames = (sampleRate * TRACK_MAX_EXTRA_BUFFER_MS) / 1000,
+            )
+            val timestamp = AudioTimestamp()
+            var framesWritten = 0L
+            var trimmedChunks = 0L
+            // Smallest number of chunks left waiting behind the one just taken, over the current
+            // window. Above zero for a whole window means this thread never once had to wait:
+            // that many chunks are a standing delay, not jitter absorption.
+            var minBacklog = Int.MAX_VALUE
+            var backlogWindowStartMs = SystemClock.elapsedRealtime()
+            var lastStatsMs = backlogWindowStartMs
             while (true) {
                 val chunk = try {
                     queue.poll(POLL_TIMEOUT_MS)
@@ -390,9 +415,11 @@ class UsbCaptureAudioLoop(
                     continue
                 }
                 if (chunk == null) {
+                    minBacklog = 0
                     if (!running.get() && queue.isEmpty) break
                     continue
                 }
+                minBacklog = minOf(minBacklog, queue.size)
                 val buffer = chunk.buffer
                 buffer.position(0)
                 buffer.limit(chunk.sizeBytes)
@@ -404,26 +431,153 @@ class UsbCaptureAudioLoop(
                             running.set(false)
                             return
                         }
+                        framesWritten += w / bytesPerFrame
                     }
                 } finally {
                     recyclePcmBuffer(pcmBufferPool, chunk)
                 }
-                // An isolated underrun is just clock drift between the capture device and the
-                // speaker; several in one window mean the buffer is too small for this device.
-                val underruns = track.underrunCount
-                windowUnderruns += (underruns - lastUnderruns).coerceAtLeast(0)
-                lastUnderruns = underruns
                 val nowMs = SystemClock.elapsedRealtime()
-                if (nowMs - windowStartMs >= UNDERRUN_WINDOW_MS) {
-                    if (windowUnderruns >= UNDERRUNS_PER_WINDOW_TO_GROW) {
-                        growTrackBufferAfterUnderruns(track, growStepFrames)
+                tuner.onChunkWritten(nowMs)
+                if (nowMs - backlogWindowStartMs >= BACKLOG_WINDOW_MS) {
+                    if (minBacklog in 1 until Int.MAX_VALUE) {
+                        var dropped = 0
+                        while (dropped < minBacklog) {
+                            val stale = queue.pollNow() ?: break
+                            recyclePcmBuffer(pcmBufferPool, stale)
+                            dropped++
+                        }
+                        trimmedChunks += dropped
+                        Log.v(logTag, "Standing audio backlog; trimmed $dropped chunks to maintain sync.")
                     }
-                    windowUnderruns = 0
-                    windowStartMs = nowMs
+                    minBacklog = Int.MAX_VALUE
+                    backlogWindowStartMs = nowMs
+                }
+                if (nowMs - lastStatsMs >= STATS_LOG_INTERVAL_MS) {
+                    lastStatsMs = nowMs
+                    val outputPendingMs =
+                        measureOutputPendingMs(track, timestamp, framesWritten, sampleRate)
+                    Log.i(
+                        logTag,
+                        "usb_cap_audio_latency stats captureBacklogMs=$captureBacklogMs " +
+                            "queuedChunks=${queue.size} outputPendingMs=$outputPendingMs " +
+                            "trackBufferFrames=${track.bufferSizeInFrames} " +
+                            "underruns=${track.underrunCount} trimmedChunks=$trimmedChunks",
+                    )
                 }
             }
         } catch (e: Exception) {
             Log.w(logTag, "Play loop failed", e)
+        }
+    }
+
+    /**
+     * Audio captured by the device but not yet read by us, in ms; -1 when unavailable.
+     * Diagnostic only.
+     */
+    private fun measureCaptureBacklogMs(
+        record: AudioRecord,
+        timestamp: AudioTimestamp,
+        framesRead: Long,
+        sampleRate: Int,
+    ): Long = runCatching {
+        if (record.getTimestamp(timestamp, AudioTimestamp.TIMEBASE_MONOTONIC) != AudioRecord.SUCCESS) {
+            return@runCatching -1L
+        }
+        val elapsedFrames = ((System.nanoTime() - timestamp.nanoTime) * sampleRate) / NANOS_PER_SECOND
+        ((timestamp.framePosition + elapsedFrames - framesRead) * 1000L) / sampleRate
+    }.getOrDefault(-1L)
+
+    /**
+     * Audio written to the track but not yet audible (track buffer + mixer + output device),
+     * in ms; -1 when unavailable. Diagnostic only.
+     */
+    private fun measureOutputPendingMs(
+        track: AudioTrack,
+        timestamp: AudioTimestamp,
+        framesWritten: Long,
+        sampleRate: Int,
+    ): Long = runCatching {
+        if (!track.getTimestamp(timestamp)) return@runCatching -1L
+        val elapsedFrames = ((System.nanoTime() - timestamp.nanoTime) * sampleRate) / NANOS_PER_SECOND
+        ((framesWritten - timestamp.framePosition - elapsedFrames) * 1000L) / sampleRate
+    }.getOrDefault(-1L)
+
+    /**
+     * Keeps the AudioTrack's working buffer as small as this device tolerates. Grows it a step
+     * when playback keeps underrunning, but, unlike a grow-only tuner, gives the step back after
+     * a clean stretch and never exceeds the starting size by more than maxExtraFrames. Otherwise
+     * every transient stall (source signal change, a busy system) over a long session would add
+     * delay that is never recovered.
+     */
+    private class TrackBufferTuner(
+        private val track: AudioTrack,
+        private val stepFrames: Int,
+        maxExtraFrames: Int,
+    ) {
+        private var floorFrames = track.bufferSizeInFrames
+        private val maxFrames =
+            (floorFrames + maxExtraFrames).coerceAtMost(track.bufferCapacityInFrames)
+        private var tunedFrames = floorFrames
+        private var lastUnderruns = track.underrunCount
+        private var windowUnderruns = 0
+        private var windowStartMs = SystemClock.elapsedRealtime()
+        private var lastTroubleMs = windowStartMs
+        private var lastShrinkMs = 0L
+        private var hasShrunk = false
+
+        fun onChunkWritten(nowMs: Long) {
+            val underruns = track.underrunCount
+            windowUnderruns += (underruns - lastUnderruns).coerceAtLeast(0)
+            lastUnderruns = underruns
+            if (nowMs - windowStartMs < UNDERRUN_WINDOW_MS) return
+            // An isolated underrun is just clock drift between the capture device and the
+            // speaker; several in one window mean the buffer is too small for this device.
+            val needsMore = windowUnderruns >= UNDERRUNS_PER_WINDOW_TO_GROW
+            if (windowUnderruns > 1) lastTroubleMs = nowMs
+            windowUnderruns = 0
+            windowStartMs = nowMs
+
+            // The platform recreates the track on output route changes, which can restore the
+            // full-capacity buffer (and with it the full-capacity delay).
+            val actualFrames = track.bufferSizeInFrames
+            if (actualFrames != tunedFrames) {
+                Log.i(
+                    logTag,
+                    "usb_cap_audio_latency track buffer changed underneath us " +
+                        "($actualFrames frames); restoring $tunedFrames",
+                )
+                apply(tunedFrames)
+            }
+
+            if (needsMore && tunedFrames < maxFrames) {
+                val before = tunedFrames
+                apply((tunedFrames + stepFrames).coerceAtMost(maxFrames))
+                if (hasShrunk && nowMs - lastShrinkMs < SHRINK_PROBATION_MS) {
+                    // Shrinking just proved too small; stop retrying below this size.
+                    floorFrames = tunedFrames
+                }
+                Log.i(
+                    logTag,
+                    "usb_cap_audio_latency repeated underruns; track buffer $before -> " +
+                        "$tunedFrames frames (floor=$floorFrames max=$maxFrames)",
+                )
+            } else if (tunedFrames > floorFrames && nowMs - lastTroubleMs >= SHRINK_AFTER_CLEAN_MS) {
+                val before = tunedFrames
+                apply((tunedFrames - stepFrames).coerceAtLeast(floorFrames))
+                hasShrunk = true
+                lastShrinkMs = nowMs
+                lastTroubleMs = nowMs
+                Log.i(
+                    logTag,
+                    "usb_cap_audio_latency playback stable; track buffer $before -> " +
+                        "$tunedFrames frames (floor=$floorFrames)",
+                )
+            }
+        }
+
+        private fun apply(wantedFrames: Int) {
+            runCatching { track.setBufferSizeInFrames(wantedFrames) }
+            tunedFrames = track.bufferSizeInFrames
         }
     }
 
@@ -461,6 +615,9 @@ class UsbCaptureAudioLoop(
 
         val isFull: Boolean
             get() = synchronized(lock) { chunks.size >= capacity }
+
+        val size: Int
+            get() = synchronized(lock) { chunks.size }
 
         fun offerDroppingOldest(chunk: PcmChunk): PcmChunk? =
             synchronized(lock) {
@@ -593,5 +750,12 @@ class UsbCaptureAudioLoop(
         private const val TRACK_TARGET_BUFFER_MS: Int = 20
         private const val UNDERRUN_WINDOW_MS: Long = 5_000L
         private const val UNDERRUNS_PER_WINDOW_TO_GROW: Int = 3
+        private const val TRACK_MAX_EXTRA_BUFFER_MS: Int = 60
+        private const val SHRINK_AFTER_CLEAN_MS: Long = 120_000L
+        private const val SHRINK_PROBATION_MS: Long = 60_000L
+        private const val BACKLOG_WINDOW_MS: Long = 2_000L
+        private const val CAPTURE_BACKLOG_CHECK_MS: Long = 10_000L
+        private const val STATS_LOG_INTERVAL_MS: Long = 300_000L
+        private const val NANOS_PER_SECOND: Long = 1_000_000_000L
     }
 }
