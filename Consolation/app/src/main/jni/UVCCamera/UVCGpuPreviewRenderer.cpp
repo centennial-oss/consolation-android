@@ -431,6 +431,7 @@ struct UVCGpuPreviewRenderer::Impl {
 	void refreshSurfaceSize(bool force);
 	void drawQuad(ProgramKind kind);
 	bool drawHardwareBuffer(uvc_frame_t *frame);
+	uint64_t swapReturnNs = 0;
 	bool drawPlanarHardware(uvc_frame_t *frame);
 	GLuint planeTextureFor(void *ahb, uint64_t id);
 	void destroyPlaneImages();
@@ -473,6 +474,7 @@ bool UVCGpuPreviewRenderer::render(uvc_frame_t *frame, ANativeWindow *window,
 			impl->destroySurface();
 			return false;
 		}
+		impl->swapReturnNs = now_ns();
 		impl->captureRenderFence();
 		if (frame_ready_ns)
 			*frame_ready_ns = ready_ns;
@@ -486,6 +488,7 @@ bool UVCGpuPreviewRenderer::render(uvc_frame_t *frame, ANativeWindow *window,
 				impl->destroySurface();
 				return false;
 			}
+			impl->swapReturnNs = now_ns();
 			if (frame_ready_ns)
 				*frame_ready_ns = ready_ns;
 			return true;
@@ -504,9 +507,15 @@ bool UVCGpuPreviewRenderer::render(uvc_frame_t *frame, ANativeWindow *window,
 		impl->destroySurface();
 		return false;
 	}
+	impl->swapReturnNs = now_ns();
 	if (frame_ready_ns)
 		*frame_ready_ns = ready_ns;
 	return true;
+}
+
+uint64_t UVCGpuPreviewRenderer::lastSwapReturnNs() const
+{
+	return impl ? impl->swapReturnNs : 0;
 }
 
 int UVCGpuPreviewRenderer::takeRenderFenceFd()

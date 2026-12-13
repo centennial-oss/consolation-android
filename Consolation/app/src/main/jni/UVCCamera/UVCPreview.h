@@ -51,7 +51,10 @@
 #define DEFAULT_PREVIEW_FPS_MAX 30
 #define DEFAULT_PREVIEW_MODE 0
 #define DEFAULT_BANDWIDTH 1.0f
-#define UVC_PROCESSING_STATS_COUNT 30
+#define UVC_PROCESSING_STATS_COUNT 60
+/* Frame timeline: samples kept per series between two stats reads, for the
+ * percentiles.  A read every second covers 240 fps. */
+#define UVC_TIMELINE_WINDOW_SAMPLES 256
 
 typedef uvc_error_t (*convFunc_t)(uvc_frame_t *in, uvc_frame_t *out);
 
@@ -293,6 +296,27 @@ private:
 	std::atomic<uint64_t> processingEndToEndLatencyCount;
 	std::atomic<uint64_t> processingEndToEndLatencyTotalNs;
 	std::atomic<uint64_t> processingEndToEndLatencyMaxNs;
+	/* Frame timeline.  The first three series cover every frame libuvc
+	 * delivers, the last two only frames that reached the screen.  Stats
+	 * slots 30.. hold count, avg, max, p50, p95, p99 for each, in this order. */
+	enum {
+		TIMELINE_RECEPTION,		// first to last image bytes (transfer completions)
+		TIMELINE_BOUNDARY_WAIT,	// last image bytes to publication by libuvc
+		TIMELINE_TRANSFER_WAIT,	// longest completion-to-processing wait of the frame's transfers
+		TIMELINE_CAPTURE_TO_PRESENT,	// first image bytes to the swap/post call returning
+		TIMELINE_PRESENT_CALL,	// duration of the swap/post call
+		TIMELINE_SERIES_COUNT
+	};
+	struct TimelineSeries {
+		uint32_t count;
+		uint64_t total_ns;
+		uint64_t max_ns;
+		uint32_t sample_us[UVC_TIMELINE_WINDOW_SAMPLES];
+	};
+	/* One lock for all series, so a stats read never splits a frame. */
+	pthread_mutex_t mTimelineMutex;
+	TimelineSeries mTimeline[TIMELINE_SERIES_COUNT];
+	static void timelineAdd(TimelineSeries &series, uint64_t duration_ns);
 	std::atomic<uint64_t> processingPayloadCount;
 	std::atomic<uint64_t> processingPayloadTotalBytes;
 	std::atomic<uint64_t> processingPayloadMaxBytes;
@@ -369,6 +393,10 @@ private:
 	void recordSurfaceCopyTiming(uint64_t duration_ns);
 	void recordEndToEndLatencyDuration(uint64_t duration_ns);
 	void recordEndToEndLatencyTiming(uint64_t start_ns, uint64_t end_ns);
+	/** Once for each frame libuvc delivers, presented or not. */
+	void recordFrameDelivered(const uvc_frame_t *frame);
+	/** On the thread that presented the frame, once the swap or post returned. */
+	void recordFramePresented(const uvc_frame_t *frame);
 	void recordPayloadBytes(size_t bytes);
 	void recordPreviewQueueDepthSample(uint64_t depth_frames);
 	void recordMjpegDecodedVisualSample(uint32_t sequence, size_t bytes,

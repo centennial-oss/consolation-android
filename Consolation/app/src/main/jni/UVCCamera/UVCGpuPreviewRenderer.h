@@ -11,6 +11,9 @@ public:
 	~UVCGpuPreviewRenderer();
 
 	bool render(uvc_frame_t *frame, ANativeWindow *window, uint64_t *frame_ready_ns);
+	/** CLOCK_MONOTONIC ns at which eglSwapBuffers returned for the last frame
+	 * render() put on screen (frame_ready_ns is taken just before that call). */
+	uint64_t lastSwapReturnNs() const;
 	/** After rendering a frame whose planes are AHardwareBuffers: a native
 	 * fence fd that signals when the GPU has finished reading them, or -1.
 	 * Ownership passes to the caller (hand it to AHardwareBuffer_lock). */

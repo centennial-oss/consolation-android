@@ -22,6 +22,7 @@ import org.centennialoss.consolation.R
 import org.centennialoss.consolation.audio.UsbCaptureAudioLoop
 import org.centennialoss.consolation.core.capture.CaptureDevice
 import org.centennialoss.consolation.core.telemetry.TelemetrySnapshot
+import org.centennialoss.consolation.core.telemetry.TimingStats
 import org.centennialoss.consolation.logging.AppLog as Log
 import org.centennialoss.consolation.preview.UsbPreviewSurfaceHints.applyForUsbPreviewLatency
 import org.centennialoss.consolation.preview.UsbPreviewSurfaceHints.setDefaultBufferSizeIfValid
@@ -181,6 +182,11 @@ class UvccameraLibPreviewBackend(
     private var lastNativeUvcCbMaxMs: Double = 0.0
     private var lastNativeCbLagAvgMs: Double = 0.0
     private var lastNativeCbLagMaxMs: Double = 0.0
+    private var lastNativeReception: TimingStats? = null
+    private var lastNativeBoundaryWait: TimingStats? = null
+    private var lastNativeTransferWait: TimingStats? = null
+    private var lastNativeCaptureToPresent: TimingStats? = null
+    private var lastNativePresentCall: TimingStats? = null
     private var lastNativeCbLagCount: Long = 0L
     private var lastNativePubFps: Double = 0.0
     private var lastNativePreCbSkip: Long = 0L
@@ -697,6 +703,11 @@ class UvccameraLibPreviewBackend(
             lastNativePublishedCountRaw = nativePublishedCount
             lastNativeStreamDrop = processingStats.getOrElse(28) { 0L }
             lastNativeIsIsochronous = processingStats.getOrElse(29) { 0L } != 0L
+            lastNativeReception = timingStats(processingStats, 30)
+            lastNativeBoundaryWait = timingStats(processingStats, 36)
+            lastNativeTransferWait = timingStats(processingStats, 42)
+            lastNativeCaptureToPresent = timingStats(processingStats, 48)
+            lastNativePresentCall = timingStats(processingStats, 54)
             return TelemetrySnapshot(
                 fps = actualFps,
                 droppedFrames = droppedFrames,
@@ -724,6 +735,11 @@ class UvccameraLibPreviewBackend(
                 nativeFrameInterval100ns = lastNativeFrameInterval100ns,
                 nativeAltSetting = lastNativeAltSetting,
                 nativeIsIsochronous = lastNativeIsIsochronous,
+                nativeReception = lastNativeReception,
+                nativeBoundaryWait = lastNativeBoundaryWait,
+                nativeTransferWait = lastNativeTransferWait,
+                nativeCaptureToPresent = lastNativeCaptureToPresent,
+                nativePresentCall = lastNativePresentCall,
             )
         }
         return TelemetrySnapshot(
@@ -753,6 +769,11 @@ class UvccameraLibPreviewBackend(
             nativeFrameInterval100ns = lastNativeFrameInterval100ns,
             nativeAltSetting = lastNativeAltSetting,
             nativeIsIsochronous = lastNativeIsIsochronous,
+            nativeReception = lastNativeReception,
+            nativeBoundaryWait = lastNativeBoundaryWait,
+            nativeTransferWait = lastNativeTransferWait,
+            nativeCaptureToPresent = lastNativeCaptureToPresent,
+            nativePresentCall = lastNativePresentCall,
         )
     }
 
@@ -1567,6 +1588,11 @@ class UvccameraLibPreviewBackend(
         lastNativeUvcCbMaxMs = 0.0
         lastNativeCbLagAvgMs = 0.0
         lastNativeCbLagMaxMs = 0.0
+        lastNativeReception = null
+        lastNativeBoundaryWait = null
+        lastNativeTransferWait = null
+        lastNativeCaptureToPresent = null
+        lastNativePresentCall = null
         lastNativeCbLagCount = 0L
         lastNativePubFps = 0.0
         lastNativePreCbSkip = 0L
@@ -1578,6 +1604,20 @@ class UvccameraLibPreviewBackend(
     }
 
     private fun nsToMs(ns: Long): Double = ns / 1_000_000.0
+
+    /** Six native slots from [base]: count, avg, max, p50, p95, p99 (ns). Null when count is 0. */
+    private fun timingStats(stats: LongArray, base: Int): TimingStats? {
+        val count = stats.getOrElse(base) { 0L }
+        if (count <= 0L) return null
+        return TimingStats(
+            count = count,
+            avgMs = nsToMs(stats.getOrElse(base + 1) { 0L }),
+            maxMs = nsToMs(stats.getOrElse(base + 2) { 0L }),
+            p50Ms = nsToMs(stats.getOrElse(base + 3) { 0L }),
+            p95Ms = nsToMs(stats.getOrElse(base + 4) { 0L }),
+            p99Ms = nsToMs(stats.getOrElse(base + 5) { 0L }),
+        )
+    }
     private fun bytesToKb(bytes: Long): Double = bytes / 1024.0
 
     /** libuvc bandwidth hint [0..1]; lower leaves headroom when stepping up to high fps at HD. */

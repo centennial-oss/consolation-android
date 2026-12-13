@@ -493,6 +493,17 @@ typedef struct uvc_frame {
 	struct timeval capture_time;
 	/** CLOCK_MONOTONIC ns when libuvc completed assembly of this frame payload. */
 	uint64_t arrival_monotonic_ns;
+	/** Frame timeline, CLOCK_MONOTONIC ns, 0 when unknown: the completion
+	 * callback was entered for the transfer carrying the frame's first image
+	 * bytes, for the one carrying its last, and libuvc published the frame.
+	 * Unlike arrival_monotonic_ns these cover reception and the wait for a
+	 * frame boundary. */
+	uint64_t first_data_monotonic_ns;
+	uint64_t last_data_monotonic_ns;
+	uint64_t publish_monotonic_ns;
+	/** Longest time (ns) one of the frame's transfers waited between its
+	 * completion callback and being processed (ISO ordered drain). */
+	uint64_t transfer_wait_max_ns;
 	/** Handle on the device that produced the image.
 	 * @warning You must not call any uvc_* functions during a callback. */
 	uvc_device_handle_t *source;

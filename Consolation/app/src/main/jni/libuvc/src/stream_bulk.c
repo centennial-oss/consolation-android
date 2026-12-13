@@ -171,6 +171,7 @@ static void _uvc_bulk_payload_data(uvc_stream_handle_t *strmh,
 
 	memcpy(strmh->outbuf + strmh->got_bytes, data, data_len);
 	strmh->got_bytes += data_len;
+	_uvc_note_frame_data(strmh);
 	/* The end of the payload does its own bookkeeping, end-of-image check
 	 * included; until then, let anyone decoding ahead see the new bytes. */
 	if (more_coming)

@@ -340,6 +340,7 @@ static unsigned int _uvc_iso_host_packet_cap(uvc_stream_handle_t *strmh) {
 #endif
 			 memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
 			 strmh->got_bytes += data_len;
+			 _uvc_note_frame_data(strmh);
 			 if (_uvc_mjpeg_note_payload_append(strmh)) {
 				 _uvc_mjpeg_publish_on_eoi(strmh, header_info, "iso-eoi");
 				 return;

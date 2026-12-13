@@ -295,6 +295,7 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
 	processingEndToEndLatencyCount(0),
 	processingEndToEndLatencyTotalNs(0),
 	processingEndToEndLatencyMaxNs(0),
+	mTimeline(),
 	processingPayloadCount(0),
 	processingPayloadTotalBytes(0),
 	processingPayloadMaxBytes(0),
@@ -321,6 +322,7 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
 	ENTER();
 	pthread_cond_init(&preview_sync, NULL);
 	pthread_mutex_init(&preview_mutex, NULL);
+	pthread_mutex_init(&mTimelineMutex, NULL);
 	pthread_mutex_init(&preview_queue_mutex, NULL);
 	pthread_cond_init(&mjpeg_decode_sync, NULL);
 	pthread_mutex_init(&mjpeg_decode_mutex, NULL);
@@ -610,6 +612,9 @@ void UVCPreview::emitGpuPlanarFrame(uvc_frame_t *out, const uvc_frame_t *frame,
 	out->sequence = frame->sequence;
 	out->capture_time = frame->capture_time;
 	out->arrival_monotonic_ns = frame->arrival_monotonic_ns;
+	out->first_data_monotonic_ns = frame->first_data_monotonic_ns;
+	out->last_data_monotonic_ns = frame->last_data_monotonic_ns;
+	out->publish_monotonic_ns = frame->publish_monotonic_ns;
 	out->source = frame->source;
 	out->yuv_subsampling = subsamp;
 	out->integrity_sample_hash = 0;
@@ -712,6 +717,7 @@ UVCPreview::~UVCPreview() {
 	clearCaptureFrame();
 	clear_pool();
 	pthread_mutex_destroy(&preview_mutex);
+	pthread_mutex_destroy(&mTimelineMutex);
 	pthread_mutex_destroy(&preview_queue_mutex);
 	pthread_cond_destroy(&preview_sync);
 	pthread_mutex_destroy(&mjpeg_decode_mutex);
@@ -855,6 +861,52 @@ void UVCPreview::recordEndToEndLatencyTiming(uint64_t start_ns, uint64_t end_ns)
 	if (!start_ns || end_ns <= start_ns)
 		return;
 	recordEndToEndLatencyDuration(end_ns - start_ns);
+}
+
+/* When the present call (swap or post) for the frame this thread last put on
+ * screen was entered and when it returned; 0 when it presented nothing. */
+static thread_local uint64_t t_present_call_ns, t_present_return_ns;
+
+void UVCPreview::timelineAdd(TimelineSeries &series, uint64_t duration_ns) {
+	if (series.count < UVC_TIMELINE_WINDOW_SAMPLES)
+		series.sample_us[series.count] = (uint32_t)std::min<uint64_t>(
+			duration_ns / 1000ULL, UINT32_MAX);
+	series.count++;
+	series.total_ns += duration_ns;
+	if (duration_ns > series.max_ns)
+		series.max_ns = duration_ns;
+}
+
+/* The end-to-end latency above starts when the frame was complete (or, for
+ * formats without an end marker, published) and ends before the swap.  The
+ * timeline starts at the frame's first image bytes and ends when the swap or
+ * post call returned. */
+void UVCPreview::recordFrameDelivered(const uvc_frame_t *frame) {
+	const uint64_t first_ns = frame->first_data_monotonic_ns;
+	const uint64_t last_ns = frame->last_data_monotonic_ns;
+	const uint64_t publish_ns = frame->publish_monotonic_ns;
+	if (!first_ns || last_ns < first_ns || publish_ns < last_ns)
+		return;
+	pthread_mutex_lock(&mTimelineMutex);
+	timelineAdd(mTimeline[TIMELINE_RECEPTION], last_ns - first_ns);
+	timelineAdd(mTimeline[TIMELINE_BOUNDARY_WAIT], publish_ns - last_ns);
+	timelineAdd(mTimeline[TIMELINE_TRANSFER_WAIT], frame->transfer_wait_max_ns);
+	pthread_mutex_unlock(&mTimelineMutex);
+}
+
+void UVCPreview::recordFramePresented(const uvc_frame_t *frame) {
+	const uint64_t call_ns = t_present_call_ns;
+	const uint64_t return_ns = t_present_return_ns;
+	const uint64_t first_ns = frame->first_data_monotonic_ns;
+	t_present_call_ns = 0;
+	t_present_return_ns = 0;
+	if (!first_ns || return_ns < first_ns)
+		return;
+	pthread_mutex_lock(&mTimelineMutex);
+	timelineAdd(mTimeline[TIMELINE_CAPTURE_TO_PRESENT], return_ns - first_ns);
+	if (call_ns && return_ns >= call_ns)
+		timelineAdd(mTimeline[TIMELINE_PRESENT_CALL], return_ns - call_ns);
+	pthread_mutex_unlock(&mTimelineMutex);
 }
 
 void UVCPreview::recordPayloadBytes(size_t bytes) {
@@ -1052,6 +1104,47 @@ void UVCPreview::getAndResetProcessingStats(uint64_t stats[UVC_PROCESSING_STATS_
 	stats[27] = stream_published_count;
 	stats[28] = stream_dropped_before_cb_count;
 	stats[29] = stream_is_isochronous ? 1 : 0;
+	{
+		/* Taken whole under the lock; the sorting happens here, on the
+		 * thread asking for the stats. */
+		static_assert(30 + 6 * TIMELINE_SERIES_COUNT == UVC_PROCESSING_STATS_COUNT,
+			"timeline stats slots");
+		TimelineSeries window[TIMELINE_SERIES_COUNT];
+		pthread_mutex_lock(&mTimelineMutex);
+		memcpy(window, mTimeline, sizeof(window));
+		for (TimelineSeries &series : mTimeline) {
+			series.count = 0;
+			series.total_ns = 0;
+			series.max_ns = 0;
+		}
+		pthread_mutex_unlock(&mTimelineMutex);
+		for (int i = 0; i < TIMELINE_SERIES_COUNT; i++) {
+			TimelineSeries &series = window[i];
+			uint64_t *out = stats + 30 + 6 * i;
+			const uint32_t n = std::min<uint32_t>(series.count,
+				UVC_TIMELINE_WINDOW_SAMPLES);
+			const auto percentile = [&series, n](uint32_t pct) -> uint64_t {
+				/* nearest rank */
+				const uint32_t rank = (n * pct + 99) / 100;
+				return (uint64_t)series.sample_us[rank ? rank - 1 : 0] * 1000ULL;
+			};
+			out[0] = series.count;	/* 0: nothing measured, the rest means nothing */
+			if (!n) {
+				out[1] = out[2] = out[3] = out[4] = out[5] = 0;
+				continue;
+			}
+			qsort(series.sample_us, n, sizeof(series.sample_us[0]),
+				[](const void *a, const void *b) -> int {
+					const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+					return (x > y) - (x < y);
+				});
+			out[1] = series.total_ns / series.count;
+			out[2] = series.max_ns;
+			out[3] = percentile(50);
+			out[4] = percentile(95);
+			out[5] = percentile(99);
+		}
+	}
 }
 
 int UVCPreview::setPreviewSize(int width, int height, int min_fps, int max_fps, int mode, float bandwidth) {
@@ -1393,6 +1486,11 @@ bool UVCPreview::admitFrame(uvc_frame_t *frame) {
 					(uint64_t)(frame->sequence - last_seq - 1U),
 					std::memory_order_relaxed);
 			}
+			/* A frame the publish callback declined comes round again. */
+			if (frame->sequence != last_seq)
+				recordFrameDelivered(frame);
+		} else {
+			recordFrameDelivered(frame);
 		}
 		processingUvcSeqState.store(
 			UVC_SEQ_STATE_VALID_BIT | (uint64_t)frame->sequence,
@@ -1556,6 +1654,8 @@ void UVCPreview::uvc_preview_frame_callback(uvc_frame_t *frame, void *vptr_args)
 						&& frame->arrival_monotonic_ns)
 					preview->recordEndToEndLatencyTiming(frame->arrival_monotonic_ns,
 						preview_ready_ns);
+				if (preview_rendered)
+					preview->recordFramePresented(frame);
 
 				uvc_frame_t *rgbx = preview->convertPreviewFrameToRgbx(frame);
 				if (LIKELY(rgbx)) {
@@ -1569,6 +1669,7 @@ void UVCPreview::uvc_preview_frame_callback(uvc_frame_t *frame, void *vptr_args)
 							if (frame->arrival_monotonic_ns)
 								preview->recordEndToEndLatencyTiming(
 									frame->arrival_monotonic_ns, t_end);
+							preview->recordFramePresented(frame);
 						}
 						pthread_mutex_unlock(&preview->preview_mutex);
 					}
@@ -1589,6 +1690,8 @@ void UVCPreview::uvc_preview_frame_callback(uvc_frame_t *frame, void *vptr_args)
 					&& frame->arrival_monotonic_ns)
 				preview->recordEndToEndLatencyTiming(frame->arrival_monotonic_ns,
 					preview_ready_ns);
+			if (preview_rendered)
+				preview->recordFramePresented(frame);
 
 			if (preview_rendered) {
 				if (!has_preview_callback && !has_capture_consumers)
@@ -1637,6 +1740,9 @@ uvc_frame_t *UVCPreview::createFrameNotification(uvc_frame_t *frame) {
 	notification->sequence = frame->sequence;
 	notification->capture_time = frame->capture_time;
 	notification->arrival_monotonic_ns = frame->arrival_monotonic_ns;
+	notification->first_data_monotonic_ns = frame->first_data_monotonic_ns;
+	notification->last_data_monotonic_ns = frame->last_data_monotonic_ns;
+	notification->publish_monotonic_ns = frame->publish_monotonic_ns;
 	notification->source = frame->source;
 	notification->actual_bytes = notification->data ? 1 : 0;
 	return notification;
@@ -2334,6 +2440,8 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 	uint64_t *frame_ready_ns, uint64_t *surface_wait_ns) {
 	bool rendered = false;
 
+	t_present_call_ns = 0;
+	t_present_return_ns = 0;
 	pthread_mutex_lock(window_mutex);
 	ANativeWindow *target = *window;
 	if (LIKELY(target)) {
@@ -2354,6 +2462,8 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 			if (frame->frame_format != UVC_FRAME_FORMAT_MJPEG
 					&& mGpuPreviewRenderer->render(frame, target, frame_ready_ns)) {
 				rendered = true;
+				t_present_call_ns = frame_ready_ns ? *frame_ready_ns : 0;
+				t_present_return_ns = mGpuPreviewRenderer->lastSwapReturnNs();
 				pthread_mutex_unlock(window_mutex);
 				return rendered;
 			}
@@ -2374,6 +2484,8 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 							&& mGpuPreviewRenderer->render(mMjpegPreviewYuvFrame,
 								target, frame_ready_ns))) {
 						rendered = true;
+						t_present_call_ns = frame_ready_ns ? *frame_ready_ns : 0;
+						t_present_return_ns = mGpuPreviewRenderer->lastSwapReturnNs();
 						pthread_mutex_unlock(window_mutex);
 						return rendered;
 					}
@@ -2453,7 +2565,12 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 				if (rendered && frame_ready_ns)
 					*frame_ready_ns = processing_now_ns();
 			}
+			const uint64_t post_call_ns = rendered ? processing_now_ns() : 0;
 			ANativeWindow_unlockAndPost(target);
+			if (rendered) {
+				t_present_call_ns = post_call_ns;
+				t_present_return_ns = processing_now_ns();
+			}
 		}
 	}
 	pthread_mutex_unlock(window_mutex);
@@ -2504,6 +2621,9 @@ uvc_frame_t *UVCPreview::convertPreviewFrameToRgbx(uvc_frame_t *frame) {
 		return NULL;
 	}
 	rgbx->arrival_monotonic_ns = frame->arrival_monotonic_ns;
+	rgbx->first_data_monotonic_ns = frame->first_data_monotonic_ns;
+	rgbx->last_data_monotonic_ns = frame->last_data_monotonic_ns;
+	rgbx->publish_monotonic_ns = frame->publish_monotonic_ns;
 	if (frame->frame_format == UVC_FRAME_FORMAT_MJPEG) {
 		recordMjpegDecodedVisualSample(frame->sequence, frame->actual_bytes,
 			(const uint8_t *)rgbx->data, rgbx->step, rgbx->width, rgbx->height);
@@ -2654,6 +2774,8 @@ void UVCPreview::presentPlanarFrame(uvc_frame_t *frame) {
 	const bool rendered = renderFrameDirectToSurface(frame,
 		&mPreviewWindow, &preview_mutex, &frame_ready_ns,
 		&surface_wait_ns);
+	if (rendered)
+		recordFramePresented(frame);
 	{
 		/* Per-path render cost (upload+draw+swap), logged every
 		 * 600 frames so the zero-copy path can be A/B'd on device. */
@@ -2850,6 +2972,8 @@ int copyToSurface(uvc_frame_t *frame, ANativeWindow **window,
 	uint64_t *frame_ready_ns, uint64_t *surface_wait_ns) {
 	// ENTER();
 	int result = 0;
+	t_present_call_ns = 0;
+	t_present_return_ns = 0;
 	if (LIKELY(*window)) {
 		ANativeWindow_Buffer buffer;
 		const uint64_t lock_start_ns = processing_now_ns();
@@ -2873,9 +2997,12 @@ int copyToSurface(uvc_frame_t *frame, ANativeWindow **window,
 			const int transfer_h =
 				std::min((int) frame->height, buffer.height);
 			copyFrame(src, dest, w, transfer_h, src_step, dest_step);
+			const uint64_t post_call_ns = processing_now_ns();
 			if (frame_ready_ns)
-				*frame_ready_ns = processing_now_ns();
+				*frame_ready_ns = post_call_ns;
 			ANativeWindow_unlockAndPost(*window);
+			t_present_call_ns = post_call_ns;
+			t_present_return_ns = processing_now_ns();
 		} else {
 			result = -1;
 		}
@@ -2914,6 +3041,7 @@ uvc_frame_t *UVCPreview::draw_preview_one(uvc_frame_t *frame, ANativeWindow **wi
 						if (frame->arrival_monotonic_ns)
 							recordEndToEndLatencyTiming(frame->arrival_monotonic_ns,
 								t_end);
+						recordFramePresented(frame);
 					}
 					pthread_mutex_unlock(&preview_mutex);
 				} else {
@@ -2931,6 +3059,7 @@ uvc_frame_t *UVCPreview::draw_preview_one(uvc_frame_t *frame, ANativeWindow **wi
 				recordSurfaceCopyTiming(t_end - t_copy);
 				if (frame->arrival_monotonic_ns)
 					recordEndToEndLatencyTiming(frame->arrival_monotonic_ns, t_end);
+				recordFramePresented(frame);
 			}
 			pthread_mutex_unlock(&preview_mutex);
 		}

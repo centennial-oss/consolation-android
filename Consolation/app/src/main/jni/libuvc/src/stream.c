@@ -47,6 +47,7 @@
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <android/hardware_buffer.h>
+#include <sys/system_properties.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -814,6 +815,11 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason) {
 		 * EOI append time when available instead of the later publish time. */
 		strmh->hold_start_monotonic_ns = strmh->frame_complete_monotonic_ns
 			? strmh->frame_complete_monotonic_ns : uvc_diag_now_ns();
+		strmh->hold_first_data_monotonic_ns = strmh->frame_start_monotonic_ns;
+		strmh->hold_last_data_monotonic_ns = strmh->frame_last_data_monotonic_ns;
+		strmh->hold_publish_monotonic_ns =
+			strmh->frame_start_monotonic_ns ? uvc_diag_now_ns() : 0;
+		strmh->hold_xfer_wait_max_ns = strmh->frame_xfer_wait_max_ns;
 		strmh->hold_slot = strmh->out_slot;
 		strmh->holdbuf = strmh->frame_pool[strmh->hold_slot];
 		/* Publish-time fingerprint; consumers compare before reading. */
@@ -1008,7 +1014,26 @@ static void _uvc_discard_iso_transfer_gap(uvc_stream_handle_t *strmh,
 	_uvc_discard_assembled_frame(strmh, reason);
 }
 
-static void _uvc_drain_ordered_iso_transfers(uvc_stream_handle_t *strmh) {
+/** @internal
+ * @brief Whether to timestamp transfers and frames (the frame timeline).
+ *
+ * On unless turned off, to measure what the timestamps themselves cost:
+ *   adb shell setprop debug.consolation.frame_timeline 0
+ * Read when a stream starts.
+ */
+static uint8_t _uvc_timeline_enabled(void) {
+#ifdef __ANDROID__
+	char value[PROP_VALUE_MAX] = {0};
+
+	if (__system_property_get("debug.consolation.frame_timeline", value) > 0
+			&& value[0] == '0')
+		return 0;
+#endif
+	return 1;
+}
+
+static void _uvc_drain_ordered_iso_transfers(uvc_stream_handle_t *strmh,
+		uint64_t now_ns) {
 	uint32_t guard = 0;
 
 	while (strmh->num_transfer_bufs && guard++ < strmh->num_transfer_bufs) {
@@ -1040,6 +1065,10 @@ static void _uvc_drain_ordered_iso_transfers(uvc_stream_handle_t *strmh) {
 		if (pending == UVC_ISO_PENDING_COMPLETE) {
 			_uvc_diag_first_xfer_completed(strmh, ready);
 			_uvc_stream_try_acquire_outbuf(strmh);
+			strmh->xfer_monotonic_ns =
+				strmh->iso_transfer_done_monotonic_ns[transfer_id];
+			strmh->xfer_wait_ns = now_ns > strmh->xfer_monotonic_ns
+				? now_ns - strmh->xfer_monotonic_ns : 0;
 			_uvc_process_payload_iso(strmh, ready);
 		} else {
 			_uvc_discard_iso_transfer_gap(strmh, ready,
@@ -1057,7 +1086,7 @@ static void _uvc_drain_ordered_iso_transfers(uvc_stream_handle_t *strmh) {
 }
 
 static void _uvc_queue_ordered_iso_transfer(uvc_stream_handle_t *strmh,
-		struct libusb_transfer *transfer, uint8_t pending) {
+		struct libusb_transfer *transfer, uint8_t pending, uint64_t now_ns) {
 	int transfer_id = _uvc_find_transfer_id(strmh, transfer);
 
 	if (UNLIKELY(transfer_id < 0)) {
@@ -1066,7 +1095,8 @@ static void _uvc_queue_ordered_iso_transfer(uvc_stream_handle_t *strmh,
 	}
 
 	strmh->iso_transfer_pending[transfer_id] = pending;
-	_uvc_drain_ordered_iso_transfers(strmh);
+	strmh->iso_transfer_done_monotonic_ns[transfer_id] = now_ns;
+	_uvc_drain_ordered_iso_transfers(strmh, now_ns);
 }
 
 void _uvc_free_transfer(uvc_stream_handle_t *strmh, int transfer_id) {
@@ -1084,6 +1114,9 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 
 	int resubmit = 1;
 	int keep_transfer = 0;
+	/* Taken before anything else so that time spent in here, or waiting for
+	 * an earlier ISO transfer, counts against the frame and not for it. */
+	const uint64_t now_ns = strmh->timeline_enabled ? uvc_diag_now_ns() : 0;
 
 #ifndef NDEBUG
 	static int cnt = 0;
@@ -1094,9 +1127,11 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 	case LIBUSB_TRANSFER_COMPLETED:
 		if (transfer->num_iso_packets) {
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_COMPLETE);
+				UVC_ISO_PENDING_COMPLETE, now_ns);
 			return;
 		}
+		strmh->xfer_monotonic_ns = now_ns;
+		strmh->xfer_wait_ns = 0;
 		_uvc_diag_first_xfer_completed(strmh, transfer);
 		_uvc_stream_try_acquire_outbuf(strmh);
 		/* Bulk mode: a payload is one transfer or a run of them. */
@@ -1111,7 +1146,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		if (transfer->num_iso_packets) {
 			strmh->running = 0;
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_STOP);
+				UVC_ISO_PENDING_STOP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-no-device");
@@ -1121,7 +1156,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 	case LIBUSB_TRANSFER_ERROR:
 		if (transfer->num_iso_packets) {
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_STOP);
+				UVC_ISO_PENDING_STOP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-transfer-error");
@@ -1136,7 +1171,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		if (transfer->num_iso_packets) {
 			_uvc_diag_first_xfer_issue(strmh, transfer);
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_GAP);
+				UVC_ISO_PENDING_GAP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-transfer-timeout");
@@ -1148,7 +1183,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		if (transfer->num_iso_packets) {
 			_uvc_diag_first_xfer_issue(strmh, transfer);
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_STOP);
+				UVC_ISO_PENDING_STOP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-transfer-stall");
@@ -1162,7 +1197,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		if (transfer->num_iso_packets) {
 			_uvc_diag_first_xfer_issue(strmh, transfer);
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_GAP);
+				UVC_ISO_PENDING_GAP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-transfer-overflow");
@@ -1628,6 +1663,9 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
 	strmh->device_gone = 0;
 	strmh->cb_thread_started = 0;
 	strmh->seq = 0;
+	strmh->timeline_enabled = _uvc_timeline_enabled();
+	strmh->xfer_monotonic_ns = 0;
+	strmh->xfer_wait_ns = 0;
 	strmh->fid = 0;
 	strmh->pts = 0;
 	strmh->last_scr = 0;
@@ -1913,6 +1951,10 @@ static void _uvc_populate_frame_into(uvc_stream_handle_t *strmh, uvc_frame_t *fr
 	frame->capture_time.tv_sec = 0;
 	frame->capture_time.tv_usec = 0;
 	frame->arrival_monotonic_ns = strmh->hold_start_monotonic_ns;
+	frame->first_data_monotonic_ns = strmh->hold_first_data_monotonic_ns;
+	frame->last_data_monotonic_ns = strmh->hold_last_data_monotonic_ns;
+	frame->publish_monotonic_ns = strmh->hold_publish_monotonic_ns;
+	frame->transfer_wait_max_ns = strmh->hold_xfer_wait_max_ns;
 	frame->integrity_sample_hash = strmh->hold_sample_hash;
 	frame->assembly_generation = strmh->hold_asm_gen;
 	frame->iso_trace_count = strmh->hold_iso_trace_count;
