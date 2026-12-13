@@ -188,8 +188,19 @@ static void _uvc_bulk_payload_end(uvc_stream_handle_t *strmh) {
 	const uint8_t header_info = strmh->bulk_payload_bfh;
 
 	strmh->bulk_payload_open = 0;
-	if (strmh->bulk_payload_skip || !strmh->bulk_payload_has_data)
+	if (strmh->bulk_payload_skip)
 		return;
+
+	if (!strmh->bulk_payload_has_data) {
+		/* A header with nothing behind it.  Some devices end a frame this
+		 * way, the EOF bit arriving after the last image bytes: publish
+		 * now, as ISO does, rather than at the next frame's FID flip a
+		 * frame interval later.  (The trailer of an MJPEG frame held on
+		 * its EOI marker never gets here: the header took it.) */
+		if ((header_info & UVC_STREAM_EOF) && strmh->got_bytes)
+			_uvc_swap_buffers(strmh, "bulk-eof-empty");
+		return;
+	}
 
 	if (LIKELY(!strmh->bulk_payload_overflow)
 			&& _uvc_mjpeg_note_payload_append(strmh)) {
