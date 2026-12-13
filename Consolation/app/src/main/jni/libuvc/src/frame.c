@@ -238,6 +238,7 @@ uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out) {
 	out->library_frame_slot = 0;
 	out->library_hardware_buffer = NULL;
 	out->library_hardware_buffer_stride = 0;
+	out->library_hardware_buffer_id = 0;
 	out->yuv_subsampling = 0;
 	memset(out->yuv_plane_offsets, 0, sizeof(out->yuv_plane_offsets));
 	memset(out->yuv_plane_strides, 0, sizeof(out->yuv_plane_strides));

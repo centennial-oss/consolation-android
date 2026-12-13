@@ -393,9 +393,6 @@ struct UVCGpuPreviewRenderer::Impl {
 	int texHeight[3] = {};
 	GLenum texInternal[3] = {};
 	GLint texFilter[3] = {};
-	GLuint hardwareTexture = 0;
-	EGLImageKHR hardwareImage = EGL_NO_IMAGE_KHR;
-	void *hardwareBuffer = nullptr;
 	GLuint vbo = 0;
 	GLuint vao = 0;
 	int surface_width = 0;
@@ -410,16 +407,25 @@ struct UVCGpuPreviewRenderer::Impl {
 	PFNEGLDESTROYSYNCKHRPROC pDestroySync = nullptr;
 	PFNEGLDUPNATIVEFENCEFDANDROIDPROC pDupNativeFenceFD = nullptr;
 
-	/* EGLImage + texture per decoder plane buffer, keyed by the frame's
-	 * allocation id (pointers get recycled; ids never do). */
-	struct PlaneImage {
+	/* EGLImage + texture per AHardwareBuffer, keyed by the buffer's
+	 * allocation id (pointers get recycled; ids never do).  One cache for the
+	 * decoder's plane buffers and one for libuvc's frame pool slots, which a
+	 * raw stream cycles through: without it every frame would import its
+	 * buffer anew. */
+	struct BufferImage {
 		uint64_t id = 0;
 		EGLImageKHR image = EGL_NO_IMAGE_KHR;
 		GLuint tex = 0;
 	};
-	static const int PLANE_IMAGE_CACHE = 16;
-	PlaneImage planeImages[PLANE_IMAGE_CACHE];
-	int planeImageCount = 0;
+	struct BufferImageCache {
+		static const int CAPACITY = 16;
+		BufferImage entries[CAPACITY];
+		int count = 0;
+	};
+	BufferImageCache planeImages;
+	BufferImageCache poolImages;
+	/* Upper half of the ids in poolImages: the frame pool they belong to. */
+	uint32_t poolImagesGeneration = 0;
 	int lastRenderFenceFd = -1;
 
 	bool ensureEgl(ANativeWindow *target);
@@ -433,8 +439,8 @@ struct UVCGpuPreviewRenderer::Impl {
 	bool drawHardwareBuffer(uvc_frame_t *frame);
 	uint64_t swapReturnNs = 0;
 	bool drawPlanarHardware(uvc_frame_t *frame);
-	GLuint planeTextureFor(void *ahb, uint64_t id);
-	void destroyPlaneImages();
+	GLuint bufferTextureFor(BufferImageCache &cache, void *ahb, uint64_t id);
+	void destroyBufferImages(BufferImageCache &cache);
 	void captureRenderFence();
 	bool uploadAndDraw(uvc_frame_t *frame);
 	void resetTextureStorage();
@@ -485,10 +491,23 @@ bool UVCGpuPreviewRenderer::render(uvc_frame_t *frame, ANativeWindow *window,
 			const uint64_t ready_ns = now_ns();
 			if (eglSwapBuffers(impl->display, impl->surface) != EGL_TRUE) {
 				LOGW("gpu-preview: eglSwapBuffers failed err=0x%x", eglGetError());
+				if (uvc_frame_hardware_buffer_lock(frame) != UVC_SUCCESS)
+					LOGW("gpu-preview: failed to relock AHardwareBuffer frame");
 				impl->destroySurface();
 				return false;
 			}
 			impl->swapReturnNs = now_ns();
+			/* Map the buffer for the CPU again, once the GPU has read it:
+			 * on a fence where there are fences (a full wait is the
+			 * fallback inside captureRenderFence).  libuvc does the
+			 * waiting outside the lock it publishes frames under. */
+			impl->captureRenderFence();
+			{
+				const int fence_fd = impl->lastRenderFenceFd;
+				impl->lastRenderFenceFd = -1;
+				if (uvc_frame_hardware_buffer_lock_after(frame, fence_fd) != UVC_SUCCESS)
+					LOGW("gpu-preview: failed to relock AHardwareBuffer frame");
+			}
 			if (frame_ready_ns)
 				*frame_ready_ns = ready_ns;
 			return true;
@@ -658,17 +677,8 @@ void UVCGpuPreviewRenderer::Impl::destroySurface()
 		memset(textures, 0, sizeof(textures));
 		resetTextureStorage();
 	}
-	if (hardwareImage != EGL_NO_IMAGE_KHR) {
-		if (pDestroyImage)
-			pDestroyImage(display, hardwareImage);
-		hardwareImage = EGL_NO_IMAGE_KHR;
-		hardwareBuffer = nullptr;
-	}
-	if (hardwareTexture) {
-		glDeleteTextures(1, &hardwareTexture);
-		hardwareTexture = 0;
-	}
-	destroyPlaneImages();
+	destroyBufferImages(poolImages);
+	destroyBufferImages(planeImages);
 	if (lastRenderFenceFd >= 0) {
 		close(lastRenderFenceFd);
 		lastRenderFenceFd = -1;
@@ -855,39 +865,19 @@ bool UVCGpuPreviewRenderer::Impl::drawHardwareBuffer(uvc_frame_t *frame)
 
 	bool ok = false;
 	do {
-		if (hardwareBuffer != frame->library_hardware_buffer) {
-			if (hardwareImage != EGL_NO_IMAGE_KHR) {
-				if (pDestroyImage)
-					pDestroyImage(display, hardwareImage);
-				hardwareImage = EGL_NO_IMAGE_KHR;
-			}
-			EGLClientBuffer clientBuffer = pGetNativeClientBuffer(
-				(AHardwareBuffer *)frame->library_hardware_buffer);
-			if (!clientBuffer)
-				break;
-			hardwareImage = pCreateImage(display, EGL_NO_CONTEXT,
-				EGL_NATIVE_BUFFER_ANDROID, clientBuffer, NULL);
-			if (hardwareImage == EGL_NO_IMAGE_KHR) {
-				LOGW("gpu-preview: eglCreateImageKHR(AHB) failed err=0x%x",
-					eglGetError());
-				break;
-			}
-			hardwareBuffer = frame->library_hardware_buffer;
+		/* A new stream brings a new pool: nothing kept for the old one's
+		 * buffers will be asked for again, and each keeps its buffer alive. */
+		const uint32_t generation = (uint32_t)(frame->library_hardware_buffer_id >> 32);
+		if (generation != poolImagesGeneration) {
+			destroyBufferImages(poolImages);
+			poolImagesGeneration = generation;
 		}
-
-		if (!hardwareTexture) {
-			glGenTextures(1, &hardwareTexture);
-			glActiveTexture(GL_TEXTURE0);
-			glBindTexture(GL_TEXTURE_2D, hardwareTexture);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-		} else {
-			glActiveTexture(GL_TEXTURE0);
-			glBindTexture(GL_TEXTURE_2D, hardwareTexture);
-		}
-		pImageTargetTexture(GL_TEXTURE_2D, hardwareImage);
+		const GLuint tex = bufferTextureFor(poolImages,
+			frame->library_hardware_buffer, frame->library_hardware_buffer_id);
+		if (!tex)
+			break;
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, tex);
 
 		GLuint prog = program(PROGRAM_HARDWARE_LINEAR);
 		if (!prog)
@@ -909,44 +899,49 @@ bool UVCGpuPreviewRenderer::Impl::drawHardwareBuffer(uvc_frame_t *frame)
 		ok = true;
 	} while (0);
 
-	if (uvc_frame_hardware_buffer_lock(frame) != UVC_SUCCESS) {
-		LOGW("gpu-preview: failed to relock AHardwareBuffer frame");
-		ok = false;
-	}
-	if (!ok)
+	/* Drawn: the buffer stays with the GPU until render() has swapped and can
+	 * wait for the reads on a fence.  Not drawn: the caller will want the
+	 * bytes for an upload, so take it back at once. */
+	if (!ok) {
+		if (uvc_frame_hardware_buffer_lock(frame) != UVC_SUCCESS)
+			LOGW("gpu-preview: failed to relock AHardwareBuffer frame");
 		destroySurface();
+	}
 	return ok;
 }
 
-void UVCGpuPreviewRenderer::Impl::destroyPlaneImages()
+void UVCGpuPreviewRenderer::Impl::destroyBufferImages(BufferImageCache &cache)
 {
-	for (int i = 0; i < planeImageCount; i++) {
-		if (planeImages[i].tex)
-			glDeleteTextures(1, &planeImages[i].tex);
-		if (planeImages[i].image != EGL_NO_IMAGE_KHR && pDestroyImage)
-			pDestroyImage(display, planeImages[i].image);
-		planeImages[i] = PlaneImage();
+	for (int i = 0; i < cache.count; i++) {
+		if (cache.entries[i].tex)
+			glDeleteTextures(1, &cache.entries[i].tex);
+		if (cache.entries[i].image != EGL_NO_IMAGE_KHR && pDestroyImage)
+			pDestroyImage(display, cache.entries[i].image);
+		cache.entries[i] = BufferImage();
 	}
-	planeImageCount = 0;
+	cache.count = 0;
 }
 
-GLuint UVCGpuPreviewRenderer::Impl::planeTextureFor(void *ahb, uint64_t id)
+GLuint UVCGpuPreviewRenderer::Impl::bufferTextureFor(BufferImageCache &cache,
+	void *ahb, uint64_t id)
 {
-	for (int i = 0; i < planeImageCount; i++)
-		if (planeImages[i].id == id)
-			return planeImages[i].tex;
+	if (!ahb || !id)
+		return 0;
+	for (int i = 0; i < cache.count; i++)
+		if (cache.entries[i].id == id)
+			return cache.entries[i].tex;
 	if (!pGetNativeClientBuffer || !pCreateImage || !pImageTargetTexture)
 		return 0;
-	if (planeImageCount == PLANE_IMAGE_CACHE) {
-		/* Evict the oldest entry; the decoder pool is far smaller than this. */
-		if (planeImages[0].tex)
-			glDeleteTextures(1, &planeImages[0].tex);
-		if (planeImages[0].image != EGL_NO_IMAGE_KHR && pDestroyImage)
-			pDestroyImage(display, planeImages[0].image);
-		memmove(&planeImages[0], &planeImages[1],
-			sizeof(PlaneImage) * (PLANE_IMAGE_CACHE - 1));
-		planeImages[PLANE_IMAGE_CACHE - 1] = PlaneImage();
-		planeImageCount--;
+	if (cache.count == BufferImageCache::CAPACITY) {
+		/* Evict the oldest entry; the pools are far smaller than this. */
+		if (cache.entries[0].tex)
+			glDeleteTextures(1, &cache.entries[0].tex);
+		if (cache.entries[0].image != EGL_NO_IMAGE_KHR && pDestroyImage)
+			pDestroyImage(display, cache.entries[0].image);
+		memmove(&cache.entries[0], &cache.entries[1],
+			sizeof(BufferImage) * (BufferImageCache::CAPACITY - 1));
+		cache.entries[BufferImageCache::CAPACITY - 1] = BufferImage();
+		cache.count--;
 	}
 	EGLClientBuffer clientBuffer = pGetNativeClientBuffer((AHardwareBuffer *)ahb);
 	if (!clientBuffer)
@@ -954,7 +949,7 @@ GLuint UVCGpuPreviewRenderer::Impl::planeTextureFor(void *ahb, uint64_t id)
 	EGLImageKHR image = pCreateImage(display, EGL_NO_CONTEXT,
 		EGL_NATIVE_BUFFER_ANDROID, clientBuffer, NULL);
 	if (image == EGL_NO_IMAGE_KHR) {
-		LOGW("gpu-preview: eglCreateImageKHR(plane AHB) failed err=0x%x", eglGetError());
+		LOGW("gpu-preview: eglCreateImageKHR(AHB) failed err=0x%x", eglGetError());
 		return 0;
 	}
 	GLuint tex = 0;
@@ -969,10 +964,10 @@ GLuint UVCGpuPreviewRenderer::Impl::planeTextureFor(void *ahb, uint64_t id)
 		glDeleteTextures(1, &tex);
 		if (pDestroyImage)
 			pDestroyImage(display, image);
-		LOGW("gpu-preview: glEGLImageTargetTexture2DOES(plane) failed");
+		LOGW("gpu-preview: glEGLImageTargetTexture2DOES(AHB) failed");
 		return 0;
 	}
-	PlaneImage &e = planeImages[planeImageCount++];
+	BufferImage &e = cache.entries[cache.count++];
 	e.id = id;
 	e.image = image;
 	e.tex = tex;
@@ -1018,7 +1013,7 @@ bool UVCGpuPreviewRenderer::Impl::drawPlanarHardware(uvc_frame_t *frame)
 	if (!prog)
 		return false;
 	for (int i = 0; i < (gray ? 1 : 3); i++) {
-		GLuint tex = planeTextureFor(frame->yuv_hardware_buffers[i],
+		GLuint tex = bufferTextureFor(planeImages, frame->yuv_hardware_buffers[i],
 			frame->yuv_hardware_buffer_ids[i]);
 		if (!tex)
 			return false;

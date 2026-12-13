@@ -522,6 +522,11 @@ typedef struct uvc_frame {
 	void *library_hardware_buffer;
 	/** @internal Hardware-buffer row stride in bytes when library_hardware_buffer is set. */
 	size_t library_hardware_buffer_stride;
+	/** @internal Identifies library_hardware_buffer for as long as it exists and
+	 * is never given to another buffer (pointers are); 0 without one.  The upper
+	 * 32 bits are the same for all buffers of one frame pool and differ between
+	 * pools, so something cached per buffer can be dropped when they change. */
+	uint64_t library_hardware_buffer_id;
 	/** @internal Planar YUV metadata for UVC_FRAME_FORMAT_MJPEG_YUV_PLANAR. */
 	int yuv_subsampling;
 	/** Sparse content hash taken when the frame was published/produced.
@@ -1069,6 +1074,9 @@ void uvc_frame_release(uvc_frame_t *frame);
  * a CPU pointer and updates frame->data. */
 uvc_error_t uvc_frame_hardware_buffer_unlock(uvc_frame_t *frame);
 uvc_error_t uvc_frame_hardware_buffer_lock(uvc_frame_t *frame);
+/** As uvc_frame_hardware_buffer_lock, waiting first on fence_fd (a sync fence
+ * for the GPU's reads of the buffer; -1 for none).  Takes the fd. */
+uvc_error_t uvc_frame_hardware_buffer_lock_after(uvc_frame_t *frame, int fence_fd);
 
 //**********************************************************************
 // added for diagnostic

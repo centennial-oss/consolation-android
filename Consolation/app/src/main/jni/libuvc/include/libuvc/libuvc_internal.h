@@ -409,6 +409,8 @@ struct uvc_stream_handle {
   uint8_t *outbuf, *holdbuf;
   uint8_t *frame_pool[LIBUVC_FRAME_POOL_SLOTS];
   void *frame_pool_hardware_buffers[LIBUVC_FRAME_POOL_SLOTS];
+  /* Distinguishes this pool's buffers from those of every other pool. */
+  uint32_t frame_pool_generation;
   size_t frame_pool_hardware_buffer_strides[LIBUVC_FRAME_POOL_SLOTS];
   uint8_t frame_pool_hardware_buffer_locked[LIBUVC_FRAME_POOL_SLOTS];
   uint32_t frame_pool_refs[LIBUVC_FRAME_POOL_SLOTS];

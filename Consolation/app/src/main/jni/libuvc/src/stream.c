@@ -86,7 +86,10 @@ static int _uvc_frame_pick_out_slot_locked(uvc_stream_handle_t *strmh, uint32_t 
 	start = (uint32_t)((strmh->out_slot + 1u) % LIBUVC_FRAME_POOL_SLOTS);
 	for (i = 0; i < LIBUVC_FRAME_POOL_SLOTS; i++) {
 		uint32_t slot = (start + i) % LIBUVC_FRAME_POOL_SLOTS;
-		if ((slot != strmh->hold_slot) && (strmh->frame_pool_refs[slot] == 0)) {
+		if ((slot != strmh->hold_slot) && (strmh->frame_pool_refs[slot] == 0)
+				/* handed to the GPU and not mapped back: nowhere to write */
+				&& (!strmh->frame_pool_hardware_buffers[slot]
+					|| strmh->frame_pool_hardware_buffer_locked[slot])) {
 			/* Every caller starts a new frame in it. */
 			strmh->frame_pool_asm_gen[slot] = 0;
 			*slot_out = slot;
@@ -177,24 +180,41 @@ void uvc_frame_release(uvc_frame_t *frame) {
 	pthread_mutex_unlock(&strmh->cb_mutex);
 }
 
+/*
+ * Handing a pool buffer to the GPU and taking it back.
+ *
+ * AHardwareBuffer_unlock and AHardwareBuffer_lock can take a while (the lock
+ * waits for the GPU to finish with the buffer), and cb_mutex is what the USB
+ * thread publishes frames under: neither call is made with it held.  The
+ * mutex only guards the slot's "mapped" flag and the pointers into it.
+ *
+ * That is safe because the caller holds the frame, so its slot is retained
+ * and nothing is assembled into it meanwhile; and a slot that is not mapped
+ * is never picked for assembly (_uvc_frame_pick_out_slot_locked).  One
+ * thread at a time may do this for a given frame.
+ */
 uvc_error_t uvc_frame_hardware_buffer_unlock(uvc_frame_t *frame) {
 #if defined(__ANDROID__) && LIBUVC_USE_AHARDWAREBUFFER_FRAME_POOL
 	uvc_stream_handle_t *strmh;
+	AHardwareBuffer *buffer;
+	int was_locked;
 	if (!frame || !frame->library_hardware_buffer)
 		return UVC_SUCCESS;
 	if (!frame->library_frame_owner || !_uvc_frame_slot_valid(frame->library_frame_slot))
 		return UVC_ERROR_INVALID_PARAM;
 	strmh = (uvc_stream_handle_t *)frame->library_frame_owner;
+	buffer = (AHardwareBuffer *)frame->library_hardware_buffer;
 	pthread_mutex_lock(&strmh->cb_mutex);
-	if (strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot]) {
-		if (AHardwareBuffer_unlock(
-				(AHardwareBuffer *)frame->library_hardware_buffer, NULL) != 0) {
-			pthread_mutex_unlock(&strmh->cb_mutex);
-			return UVC_ERROR_IO;
-		}
-		strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 0;
-	}
+	was_locked = strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot];
+	strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 0;
 	pthread_mutex_unlock(&strmh->cb_mutex);
+	if (was_locked && AHardwareBuffer_unlock(buffer, NULL) != 0) {
+		/* Still mapped, then. */
+		pthread_mutex_lock(&strmh->cb_mutex);
+		strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 1;
+		pthread_mutex_unlock(&strmh->cb_mutex);
+		return UVC_ERROR_IO;
+	}
 	return UVC_SUCCESS;
 #else
 	(void)frame;
@@ -202,39 +222,61 @@ uvc_error_t uvc_frame_hardware_buffer_unlock(uvc_frame_t *frame) {
 #endif
 }
 
-uvc_error_t uvc_frame_hardware_buffer_lock(uvc_frame_t *frame) {
+uvc_error_t uvc_frame_hardware_buffer_lock_after(uvc_frame_t *frame, int fence_fd) {
 #if defined(__ANDROID__) && LIBUVC_USE_AHARDWAREBUFFER_FRAME_POOL
 	uvc_stream_handle_t *strmh;
+	AHardwareBuffer *buffer;
 	void *mapped = NULL;
-	if (!frame || !frame->library_hardware_buffer)
+	int locked;
+	if (!frame || !frame->library_hardware_buffer) {
+		if (fence_fd >= 0)
+			close(fence_fd);
 		return UVC_SUCCESS;
-	if (!frame->library_frame_owner || !_uvc_frame_slot_valid(frame->library_frame_slot))
-		return UVC_ERROR_INVALID_PARAM;
-	strmh = (uvc_stream_handle_t *)frame->library_frame_owner;
-	pthread_mutex_lock(&strmh->cb_mutex);
-	if (!strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot]) {
-		if (AHardwareBuffer_lock(
-				(AHardwareBuffer *)frame->library_hardware_buffer,
-				AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
-					| AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-				-1, NULL, &mapped) != 0 || !mapped) {
-			pthread_mutex_unlock(&strmh->cb_mutex);
-			return UVC_ERROR_IO;
-		}
-		strmh->frame_pool[frame->library_frame_slot] = (uint8_t *)mapped;
-		if (strmh->hold_slot == frame->library_frame_slot)
-			strmh->holdbuf = (uint8_t *)mapped;
-		if (strmh->out_slot == frame->library_frame_slot)
-			strmh->outbuf = (uint8_t *)mapped;
-		frame->data = mapped;
-		strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 1;
 	}
+	if (!frame->library_frame_owner || !_uvc_frame_slot_valid(frame->library_frame_slot)) {
+		if (fence_fd >= 0)
+			close(fence_fd);
+		return UVC_ERROR_INVALID_PARAM;
+	}
+	strmh = (uvc_stream_handle_t *)frame->library_frame_owner;
+	buffer = (AHardwareBuffer *)frame->library_hardware_buffer;
+	pthread_mutex_lock(&strmh->cb_mutex);
+	locked = strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot];
+	pthread_mutex_unlock(&strmh->cb_mutex);
+	if (locked) {
+		if (fence_fd >= 0)
+			close(fence_fd);
+		return UVC_SUCCESS;
+	}
+	/* A successful lock consumes the fence. */
+	if (AHardwareBuffer_lock(buffer,
+			AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
+				| AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+			fence_fd, NULL, &mapped) != 0 || !mapped) {
+		if (fence_fd >= 0)
+			close(fence_fd);
+		return UVC_ERROR_IO;
+	}
+	pthread_mutex_lock(&strmh->cb_mutex);
+	strmh->frame_pool[frame->library_frame_slot] = (uint8_t *)mapped;
+	if (strmh->hold_slot == frame->library_frame_slot)
+		strmh->holdbuf = (uint8_t *)mapped;
+	if (strmh->out_slot == frame->library_frame_slot && strmh->outbuf)
+		strmh->outbuf = (uint8_t *)mapped;
+	frame->data = mapped;
+	strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 1;
 	pthread_mutex_unlock(&strmh->cb_mutex);
 	return UVC_SUCCESS;
 #else
 	(void)frame;
+	if (fence_fd >= 0)
+		close(fence_fd);
 	return UVC_SUCCESS;
 #endif
+}
+
+uvc_error_t uvc_frame_hardware_buffer_lock(uvc_frame_t *frame) {
+	return uvc_frame_hardware_buffer_lock_after(frame, -1);
 }
 
 static void _uvc_discard_assembled_frame(uvc_stream_handle_t *strmh, const char *reason) {
@@ -880,6 +922,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason) {
 		strmh->publish_frame.library_frame_owner = NULL;
 		strmh->publish_frame.library_hardware_buffer = NULL;
 		strmh->publish_frame.library_hardware_buffer_stride = 0;
+		strmh->publish_frame.library_hardware_buffer_id = 0;
 		if (!taken) {
 			pthread_mutex_lock(&strmh->cb_mutex);
 			strmh->consumed_valid = 0;
@@ -1583,6 +1626,9 @@ uvc_error_t uvc_stream_open_ctrl(uvc_device_handle_t *devh,
 			: UVC_FRAME_FORMAT_UNKNOWN;
 		const int gpu_sampleable = pool_format != UVC_FRAME_FORMAT_MJPEG
 			&& pool_format != UVC_FRAME_FORMAT_H264;
+		static uint32_t pool_generations;
+		strmh->frame_pool_generation =
+			__atomic_add_fetch(&pool_generations, 1, __ATOMIC_RELAXED);
 		for (i = 0; i < LIBUVC_FRAME_POOL_SLOTS; i++) {
 			if (UNLIKELY(!_uvc_allocate_frame_pool_slot(strmh, i, stream_buf_size,
 					gpu_sampleable))) {
@@ -1900,6 +1946,7 @@ static void *_uvc_user_caller(void *arg) {
 			strmh->frame.library_frame_owner = NULL;
 			strmh->frame.library_hardware_buffer = NULL;
 			strmh->frame.library_hardware_buffer_stride = 0;
+			strmh->frame.library_hardware_buffer_id = 0;
 		}
 	}
 
@@ -1969,6 +2016,9 @@ static void _uvc_populate_frame_into(uvc_stream_handle_t *strmh, uvc_frame_t *fr
 		strmh->frame_pool_hardware_buffers[strmh->hold_slot];
 	frame->library_hardware_buffer_stride =
 		strmh->frame_pool_hardware_buffer_strides[strmh->hold_slot];
+	frame->library_hardware_buffer_id = frame->library_hardware_buffer
+		? ((uint64_t)strmh->frame_pool_generation << 32) | (strmh->hold_slot + 1u)
+		: 0;
 	_uvc_frame_retain_locked(strmh, strmh->hold_slot);
 	frame->sequence = strmh->hold_seq;
 	frame->capture_time.tv_sec = 0;
@@ -2017,6 +2067,7 @@ uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
 			strmh->frame.library_frame_owner = NULL;
 			strmh->frame.library_hardware_buffer = NULL;
 			strmh->frame.library_hardware_buffer_stride = 0;
+			strmh->frame.library_hardware_buffer_id = 0;
 		}
 		if (strmh->last_polled_seq < strmh->hold_seq) {
 			_uvc_populate_frame(strmh);
