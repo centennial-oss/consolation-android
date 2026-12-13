@@ -335,6 +335,18 @@ static jint nativeSetPreviewFrameCallback(JNIEnv *env, jobject thiz,
 	RETURN(result, jint);
 }
 
+static jint nativeSetFrameTimelineEnabled(JNIEnv *env, jobject thiz,
+	ID_TYPE id_camera, jboolean enabled) {
+
+	jint result = JNI_ERR;
+	ENTER();
+	UVCCamera *camera = reinterpret_cast<UVCCamera *>(id_camera);
+	if (LIKELY(camera)) {
+		result = camera->setFrameTimelineEnabled(enabled == JNI_TRUE);
+	}
+	RETURN(result, jint);
+}
+
 static jint nativeSetFirstFrameListener(JNIEnv *env, jobject thiz,
 	ID_TYPE id_camera, jobject jListener) {
 
@@ -2128,6 +2140,7 @@ static JNINativeMethod methods[] = {
 	{ "nativeSetCaptureDisplay",		"(JLandroid/view/Surface;)I", (void *) nativeSetCaptureDisplay },
 	{ "nativeGetAndResetProcessingStats", "(J)[J", (void *) nativeGetAndResetProcessingStats },
 	{ "nativeSetFirstFrameListener",	"(JLjava/lang/Runnable;)I", (void *) nativeSetFirstFrameListener },
+	{ "nativeSetFrameTimelineEnabled",	"(JZ)I", (void *) nativeSetFrameTimelineEnabled },
 
 	{ "nativeGetCtrlSupports",			"(J)J", (void *) nativeGetCtrlSupports },
 	{ "nativeGetProcSupports",			"(J)J", (void *) nativeGetProcSupports },

@@ -277,6 +277,7 @@ class MainActivity : ComponentActivity() {
 
         deviceRepository = UsbCaptureDeviceRepository(this)
         previewBackend = UsbVideoPreviewBackendFactory.create(this, deviceRepository)
+        syncFrameTimelineWithStats()
         previewBackend.setCaptureAudioFailureListener {
             showCaptureAudioFailureDialog()
         }
@@ -1625,6 +1626,11 @@ class MainActivity : ComponentActivity() {
         blockingErrorMessage = message
     }
 
+    /** The native per-frame timings are measured exactly while the stats are set to show. */
+    private fun syncFrameTimelineWithStats() {
+        previewBackend.setFrameTimelineEnabled(statsPosition != StatsPosition.OFF)
+    }
+
     private fun loadSettingsFromPrefs() {
         statsPosition = when (prefs.getInt(KEY_STATS_POSITION, StatsPosition.OFF.ordinal)) {
             StatsPosition.OFF.ordinal -> StatsPosition.OFF
@@ -2488,6 +2494,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     statsPosition = StatsPosition.OFF
                     isStatsVisible = false
+                    syncFrameTimelineWithStats()
                     updateStatsOverlay(previewBackend.getTelemetry())
                     persistSettings()
                 }
@@ -2498,6 +2505,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     statsPosition = StatsPosition.BOTTOM_LEFT
                     isStatsVisible = true
+                    syncFrameTimelineWithStats()
                     updateStatsOverlay(previewBackend.getTelemetry())
                     persistSettings()
                 }
@@ -2508,6 +2516,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     statsPosition = StatsPosition.BOTTOM_RIGHT
                     isStatsVisible = true
+                    syncFrameTimelineWithStats()
                     updateStatsOverlay(previewBackend.getTelemetry())
                     persistSettings()
                 }

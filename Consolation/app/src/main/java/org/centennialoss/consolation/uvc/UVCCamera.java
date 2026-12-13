@@ -532,6 +532,17 @@ public class UVCCamera {
 		}
 	}
 
+	/**
+	 * Turn the native frame timeline (reception, boundary wait, capture-to-present and the other
+	 * per-frame timings in the processing stats) on or off. Off until asked for; the camera must
+	 * be open. The system property debug.consolation.frame_timeline (1 or 0) overrides it.
+	 */
+	public synchronized void setFrameTimelineEnabled(final boolean enabled) {
+		if (mNativePtr != 0) {
+			nativeSetFrameTimelineEnabled(mNativePtr, enabled);
+		}
+	}
+
 	public synchronized long[] getAndResetProcessingStats() {
 		if (mNativePtr != 0) {
 			final long[] stats = nativeGetAndResetProcessingStats(mNativePtr);
@@ -1185,6 +1196,7 @@ public class UVCCamera {
     private static final native int nativeSetFrameCallback(final long mNativePtr, final IFrameCallback callback, final int pixelFormat);
 	private static final native long[] nativeGetAndResetProcessingStats(final long mNativePtr);
 	private static final native int nativeSetFirstFrameListener(final long mNativePtr, final Runnable listener);
+	private static final native int nativeSetFrameTimelineEnabled(final long mNativePtr, final boolean enabled);
 
 //**********************************************************************
     /**

@@ -750,6 +750,12 @@ uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
 		uvc_frame_t **frame, int32_t timeout_us);
 uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh);
 void uvc_stream_close(uvc_stream_handle_t *strmh);
+/** Turn timestamping of transfers and frames (the frame timeline: the
+ * first_data/last_data/publish times of uvc_frame) on or off, for the running
+ * stream and for streams started later.  Off until asked for.  The system
+ * property debug.consolation.frame_timeline overrides it: 1 forces it on, 0
+ * off.  A frame partly received when it changes carries no times. */
+void uvc_set_frame_timeline_enabled(uvc_device_handle_t *devh, int enabled);
 uvc_error_t uvc_get_stream_runtime_diag(uvc_device_handle_t *devh,
 		uint32_t *frame_interval_100ns,
 		int *altsetting,

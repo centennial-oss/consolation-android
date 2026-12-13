@@ -243,6 +243,7 @@ static void _uvc_discard_assembled_frame(uvc_stream_handle_t *strmh, const char 
 	_uvc_asm_discard(strmh, strmh->out_slot);
 	strmh->got_bytes = 0;
 	strmh->frame_start_monotonic_ns = 0;
+	strmh->frame_untimed = 0;
 	strmh->frame_complete_monotonic_ns = 0;
 	strmh->last_scr = 0;
 	strmh->pts = 0;
@@ -815,10 +816,15 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason) {
 		 * EOI append time when available instead of the later publish time. */
 		strmh->hold_start_monotonic_ns = strmh->frame_complete_monotonic_ns
 			? strmh->frame_complete_monotonic_ns : uvc_diag_now_ns();
-		strmh->hold_first_data_monotonic_ns = strmh->frame_start_monotonic_ns;
-		strmh->hold_last_data_monotonic_ns = strmh->frame_last_data_monotonic_ns;
-		strmh->hold_publish_monotonic_ns =
-			strmh->frame_start_monotonic_ns ? uvc_diag_now_ns() : 0;
+		if (strmh->frame_start_monotonic_ns && !strmh->frame_untimed) {
+			strmh->hold_first_data_monotonic_ns = strmh->frame_start_monotonic_ns;
+			strmh->hold_last_data_monotonic_ns = strmh->frame_last_data_monotonic_ns;
+			strmh->hold_publish_monotonic_ns = uvc_diag_now_ns();
+		} else {
+			strmh->hold_first_data_monotonic_ns = 0;
+			strmh->hold_last_data_monotonic_ns = 0;
+			strmh->hold_publish_monotonic_ns = 0;
+		}
 		strmh->hold_xfer_wait_max_ns = strmh->frame_xfer_wait_max_ns;
 		strmh->hold_slot = strmh->out_slot;
 		strmh->holdbuf = strmh->frame_pool[strmh->hold_slot];
@@ -890,6 +896,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason) {
 	strmh->seq++;
 	strmh->got_bytes = 0;
 	strmh->frame_start_monotonic_ns = 0;
+	strmh->frame_untimed = 0;
 	strmh->frame_complete_monotonic_ns = 0;
 	strmh->last_scr = 0;
 	strmh->pts = 0;
@@ -1017,19 +1024,34 @@ static void _uvc_discard_iso_transfer_gap(uvc_stream_handle_t *strmh,
 /** @internal
  * @brief Whether to timestamp transfers and frames (the frame timeline).
  *
- * On unless turned off, to measure what the timestamps themselves cost:
- *   adb shell setprop debug.consolation.frame_timeline 0
- * Read when a stream starts.
+ * As the application asked (uvc_set_frame_timeline_enabled), unless forced:
+ *   adb shell setprop debug.consolation.frame_timeline 1    on regardless
+ *   adb shell setprop debug.consolation.frame_timeline 0    off regardless
+ * The first to measure without whatever makes the application ask for it,
+ * the second to measure what the timestamps themselves cost.  Read when a
+ * stream starts and whenever the application asks.
  */
-static uint8_t _uvc_timeline_enabled(void) {
+static uint8_t _uvc_timeline_enabled(const uvc_device_handle_t *devh) {
 #ifdef __ANDROID__
 	char value[PROP_VALUE_MAX] = {0};
 
 	if (__system_property_get("debug.consolation.frame_timeline", value) > 0
-			&& value[0] == '0')
-		return 0;
+			&& value[0])
+		return value[0] != '0';
 #endif
-	return 1;
+	return devh && devh->frame_timeline_requested;
+}
+
+void uvc_set_frame_timeline_enabled(uvc_device_handle_t *devh, int enabled) {
+	uvc_stream_handle_t *strmh;
+
+	if (UNLIKELY(!devh))
+		return;
+	devh->frame_timeline_requested = enabled ? 1 : 0;
+	/* Read by the USB thread once per transfer: a plain byte will do. */
+	strmh = devh->streams;
+	if (strmh)
+		strmh->timeline_enabled = _uvc_timeline_enabled(devh);
 }
 
 static void _uvc_drain_ordered_iso_transfers(uvc_stream_handle_t *strmh,
@@ -1663,7 +1685,8 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
 	strmh->device_gone = 0;
 	strmh->cb_thread_started = 0;
 	strmh->seq = 0;
-	strmh->timeline_enabled = _uvc_timeline_enabled();
+	strmh->timeline_enabled = _uvc_timeline_enabled(strmh->devh);
+	strmh->frame_untimed = 0;
 	strmh->xfer_monotonic_ns = 0;
 	strmh->xfer_wait_ns = 0;
 	strmh->fid = 0;

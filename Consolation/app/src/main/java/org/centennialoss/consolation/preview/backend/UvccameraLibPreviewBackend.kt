@@ -180,6 +180,9 @@ class UvccameraLibPreviewBackend(
 
     private val firstFrameSignal = AtomicReference<FirstFrameSignal?>(null)
 
+    @Volatile
+    private var frameTimelineEnabled: Boolean = false
+
     /**
      * Preview connect/startPreview must never block the main thread (Input ANR). SurfaceTexture is
      * captured on the main looper, then USB/native work runs here.
@@ -687,6 +690,15 @@ class UvccameraLibPreviewBackend(
 
     override fun hasReceivedFirstVideoFrame(): Boolean = loggedFirstVideoFrame.get()
 
+    override fun setFrameTimelineEnabled(enabled: Boolean) {
+        if (frameTimelineEnabled == enabled) return
+        frameTimelineEnabled = enabled
+        // Camera calls belong on the preview executor; a session starting later reads the field.
+        runCatching {
+            uvcPreviewExecutor.execute { uvcCamera?.setFrameTimelineEnabled(frameTimelineEnabled) }
+        }
+    }
+
     override fun getTelemetry(): TelemetrySnapshot {
         val now = System.currentTimeMillis()
         val elapsed = now - lastTelemetryTime
@@ -1186,6 +1198,8 @@ class UvccameraLibPreviewBackend(
                 firstFrameSignal.getAndSet(signal)?.cancel()
                 camera.setFirstFrameListener(signal)
             }
+
+            camera.setFrameTimelineEnabled(frameTimelineEnabled)
 
             t1 = SystemClock.elapsedRealtime()
             camera.startPreview()

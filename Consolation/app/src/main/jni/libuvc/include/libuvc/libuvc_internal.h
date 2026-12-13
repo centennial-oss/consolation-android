@@ -353,6 +353,8 @@ struct uvc_stream_handle {
    * the longest gap among them.  The hold_ copies belong to the published
    * frame. */
   uint8_t timeline_enabled;
+  /* Part of the frame under assembly arrived while the timeline was off. */
+  uint8_t frame_untimed;
   uint64_t xfer_monotonic_ns, xfer_wait_ns;
   uint64_t frame_last_data_monotonic_ns, frame_xfer_wait_max_ns;
   uint64_t hold_first_data_monotonic_ns, hold_last_data_monotonic_ns, hold_publish_monotonic_ns;
@@ -482,6 +484,8 @@ struct uvc_stream_handle {
  */
 struct uvc_device_handle {
   struct uvc_device *dev;
+  /** What uvc_set_frame_timeline_enabled() last asked for; streams start with it. */
+  uint8_t frame_timeline_requested;
   struct uvc_device_handle *prev, *next;
   /** Underlying USB device handle */
   libusb_device_handle *usb_devh;

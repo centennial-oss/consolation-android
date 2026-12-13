@@ -30,7 +30,11 @@ uint64_t uvc_diag_now_ns(void);
 static inline void _uvc_note_frame_data(uvc_stream_handle_t *strmh) {
 	const uint64_t at = strmh->xfer_monotonic_ns;
 
-	if (!at)
+	if (!at) {
+		strmh->frame_untimed = 1;
+		return;
+	}
+	if (strmh->frame_untimed)
 		return;
 	/* Transfers are processed in bus order but can complete out of it. */
 	if (!strmh->frame_start_monotonic_ns) {
