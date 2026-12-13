@@ -317,7 +317,8 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
 	diagMjpegDecodedCount(0),
 	diagMjpegLastLuma(0),
 	streamingStartMonotonicNs(0),
-	firstFrameLogged(false) {
+	firstFrameLogged(false),
+	mFirstFrameListener(nullptr) {
 
 	ENTER();
 	pthread_cond_init(&preview_sync, NULL);
@@ -661,6 +662,9 @@ void UVCPreview::mjpeg_header_put(uvc_frame_t *header) {
 	pthread_mutex_unlock(&mjpeg_decode_mutex);
 }
 
+static void park_global_ref(jobject ref);
+static void delete_parked_global_refs(JNIEnv *env);
+
 UVCPreview::~UVCPreview() {
 
 	ENTER();
@@ -693,6 +697,15 @@ UVCPreview::~UVCPreview() {
 		pthread_mutex_unlock(&capture_mutex);
 	} else if UNLIKELY(mFrameCallbackObj || mPreviewFrameCallbackObj)
 		LOGW("UVCPreview::~UVCPreview: no JNIEnv for GlobalRef cleanup");
+	{
+		jobject listener = mFirstFrameListener.exchange(nullptr);
+		if (listener && jni_env)
+			jni_env->DeleteGlobalRef(listener);
+		else if (listener)
+			park_global_ref(listener);
+		if (jni_env)
+			delete_parked_global_refs(jni_env);
+	}
 	if (attached_for_cleanup && jvm)
 		jvm->DetachCurrentThread();
 
@@ -894,7 +907,101 @@ void UVCPreview::recordFrameDelivered(const uvc_frame_t *frame) {
 	pthread_mutex_unlock(&mTimelineMutex);
 }
 
+/*
+ * Global refs that could not be deleted where they were given up, for want of
+ * a JNIEnv (a thread that failed to attach) or of anywhere to put them back.
+ * They are deleted by the next caller that has one.
+ */
+static pthread_mutex_t g_parked_refs_mutex = PTHREAD_MUTEX_INITIALIZER;
+static jobject g_parked_refs[8];
+
+static void park_global_ref(jobject ref) {
+	bool parked = false;
+	pthread_mutex_lock(&g_parked_refs_mutex);
+	for (jobject &slot : g_parked_refs) {
+		if (!slot) {
+			slot = ref;
+			parked = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_parked_refs_mutex);
+	if (UNLIKELY(!parked))
+		LOGW("first-frame listener: nowhere to park a global ref, leaked");
+}
+
+static void delete_parked_global_refs(JNIEnv *env) {
+	jobject refs[sizeof(g_parked_refs) / sizeof(g_parked_refs[0])];
+	pthread_mutex_lock(&g_parked_refs_mutex);
+	memcpy(refs, g_parked_refs, sizeof(refs));
+	memset(g_parked_refs, 0, sizeof(g_parked_refs));
+	pthread_mutex_unlock(&g_parked_refs_mutex);
+	for (jobject ref : refs) {
+		if (ref)
+			env->DeleteGlobalRef(ref);
+	}
+}
+
+void UVCPreview::setFirstFrameListener(JNIEnv *env, jobject listener_obj) {
+	jobject previous = mFirstFrameListener.exchange(listener_obj);
+	if (UNLIKELY(!env)) {
+		if (previous)
+			park_global_ref(previous);
+		return;
+	}
+	if (previous)
+		env->DeleteGlobalRef(previous);
+	delete_parked_global_refs(env);
+}
+
+/* Runs the listener and is gone.  A thread of its own, so that the thread
+ * presenting frames never enters the VM. */
+static void *first_frame_notify_thread(void *arg) {
+	jobject listener = (jobject)arg;
+	JavaVM *vm = getVM();
+	JNIEnv *env = nullptr;
+	if (LIKELY(vm && vm->AttachCurrentThread(&env, nullptr) == 0 && env)) {
+		jclass clazz = env->GetObjectClass(listener);
+		jmethodID run = clazz ? env->GetMethodID(clazz, "run", "()V") : nullptr;
+		if (LIKELY(run))
+			env->CallVoidMethod(listener, run);
+		if (env->ExceptionCheck()) {
+			env->ExceptionDescribe();
+			env->ExceptionClear();
+		}
+		if (clazz)
+			env->DeleteLocalRef(clazz);
+		env->DeleteGlobalRef(listener);
+		vm->DetachCurrentThread();
+	} else {
+		LOGW("first-frame listener: could not attach to the VM");
+		park_global_ref(listener);
+	}
+	return NULL;
+}
+
+void UVCPreview::notifyFirstFramePresented() {
+	jobject listener = mFirstFrameListener.exchange(nullptr);
+	if (!listener)
+		return;
+	pthread_t thread;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	const int err = pthread_create(&thread, &attr, first_frame_notify_thread, listener);
+	pthread_attr_destroy(&attr);
+	if (UNLIKELY(err)) {
+		/* Put it back: the next frame tries again. */
+		jobject expected = nullptr;
+		LOGW("first-frame listener: pthread_create failed err=%d", err);
+		if (!mFirstFrameListener.compare_exchange_strong(expected, listener))
+			park_global_ref(listener);	/* replaced meanwhile */
+	}
+}
+
 void UVCPreview::recordFramePresented(const uvc_frame_t *frame) {
+	if (UNLIKELY(mFirstFrameListener.load(std::memory_order_relaxed) != nullptr))
+		notifyFirstFramePresented();
 	const uint64_t call_ns = t_present_call_ns;
 	const uint64_t return_ns = t_present_return_ns;
 	const uint64_t first_ns = frame->first_data_monotonic_ns;

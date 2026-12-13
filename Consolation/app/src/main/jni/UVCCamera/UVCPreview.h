@@ -343,6 +343,10 @@ private:
 	std::atomic<uint32_t> diagMjpegLastLuma;
 	volatile uint64_t streamingStartMonotonicNs;
 	volatile bool firstFrameLogged;
+	/* java.lang.Runnable (global ref) to run once, when the first frame of the
+	 * session has been put on screen; taken, and so cleared, when it fires. */
+	std::atomic<jobject> mFirstFrameListener;
+	void notifyFirstFramePresented();
 // improve performance by reducing memory allocation
 	pthread_mutex_t pool_mutex;
 	ObjectArray<uvc_frame_t *> mFramePool;
@@ -416,6 +420,8 @@ public:
 	int setPreviewTransform(int rotation_degrees, bool flip_h, bool flip_v,
 		float scale, float pan_x_ndc, float pan_y_ndc, float fit_x, float fit_y);
 	int setPreviewFrameCallback(JNIEnv *env, jobject frame_callback_obj, int pixel_format);
+	/** Takes ownership of the global ref (may be NULL to clear). */
+	void setFirstFrameListener(JNIEnv *env, jobject listener_obj);
 	int setFrameCallback(JNIEnv *env, jobject frame_callback_obj, int pixel_format);
 	int startPreview();
 	int stopPreview();

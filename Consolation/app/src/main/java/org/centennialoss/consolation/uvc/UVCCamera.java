@@ -521,6 +521,17 @@ public class UVCCamera {
 		}
 	}
 
+	/**
+	 * Run {@code listener} once, when the first frame after this call has been put on screen by
+	 * the native preview. It runs on a thread of its own, not on one that handles frames, and is
+	 * then dropped. Pass null to clear. H.264 preview is rendered by the app and never fires it.
+	 */
+	public synchronized void setFirstFrameListener(final Runnable listener) {
+		if (mNativePtr != 0) {
+			nativeSetFirstFrameListener(mNativePtr, listener);
+		}
+	}
+
 	public synchronized long[] getAndResetProcessingStats() {
 		if (mNativePtr != 0) {
 			final long[] stats = nativeGetAndResetProcessingStats(mNativePtr);
@@ -1173,6 +1184,7 @@ public class UVCCamera {
     private static final native int nativeSetPreviewFrameCallback(final long mNativePtr, final IFrameCallback callback, final int pixelFormat);
     private static final native int nativeSetFrameCallback(final long mNativePtr, final IFrameCallback callback, final int pixelFormat);
 	private static final native long[] nativeGetAndResetProcessingStats(final long mNativePtr);
+	private static final native int nativeSetFirstFrameListener(final long mNativePtr, final Runnable listener);
 
 //**********************************************************************
     /**

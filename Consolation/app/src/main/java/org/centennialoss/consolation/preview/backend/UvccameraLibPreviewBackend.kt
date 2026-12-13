@@ -35,6 +35,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -143,12 +144,41 @@ class UvccameraLibPreviewBackend(
     private var lastProbeOpenFailed: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    /**
+     * The delayed USB-audio start and its no-frame fallback are scheduled and cancelled from the
+     * preview executor, the main looper and whichever thread abandons a wedged session. Both
+     * fields, and the posting and removing of what they hold, are guarded by [deferredAudioLock].
+     */
+    private val deferredAudioLock = Any()
     private var deferredAudioRunnable: Runnable? = null
     private var deferredAudioFallbackRunnable: Runnable? = null
     private var captureAudioFailureListener: (() -> Unit)? = null
-    private var pendingAudioUsbDevice: UsbDevice? = null
-    private var pendingAudioCamera: UVCCamera? = null
-    private var pendingAudioGeneration: Long = 0L
+
+    /** What the first video frame of the session should start audio for; replaced whole. */
+    private class PendingAudio(val usbDevice: UsbDevice, val camera: UVCCamera, val generation: Long)
+
+    @Volatile
+    private var pendingAudio: PendingAudio? = null
+
+    /**
+     * What native code holds to announce the first presented frame. Native keeps a reference
+     * until that frame, and for good if the session is abandoned before it, so this holds nothing
+     * itself once [cancel] is called or it has run: cancelling needs no call into native.
+     */
+    private class FirstFrameSignal(action: () -> Unit) : Runnable {
+        private val action = AtomicReference<(() -> Unit)?>(action)
+
+        fun cancel() {
+            action.set(null)
+        }
+
+        override fun run() {
+            action.getAndSet(null)?.invoke()
+        }
+    }
+
+    private val firstFrameSignal = AtomicReference<FirstFrameSignal?>(null)
 
     /**
      * Preview connect/startPreview must never block the main thread (Input ANR). SurfaceTexture is
@@ -166,8 +196,9 @@ class UvccameraLibPreviewBackend(
     /**
      * Incremented when tearing down preview so a delayed USB-audio start is ignored.
      * Also compare after [UsbCaptureAudioLoop.start] races with stop.
+     * Bumped and read on different threads.
      */
-    private var playbackGeneration: Long = 0L
+    private val playbackGeneration = AtomicLong(0L)
 
     private val loggedFirstVideoFrame = AtomicBoolean(false)
     private var lastNativeEndToEndLatencyAvgMs: Double = 0.0
@@ -667,15 +698,7 @@ class UvccameraLibPreviewBackend(
             actualFps = (observedFrames * 1000 / elapsed).toInt()
             if (nativeFrameCount > 0 && loggedFirstVideoFrame.compareAndSet(false, true)) {
                 Log.i(logTag, "playback: first video frame observed via native preview stats")
-                val audioUsbDevice = pendingAudioUsbDevice
-                val audioCamera = pendingAudioCamera
-                if (audioUsbDevice != null && audioCamera != null) {
-                    scheduleDeferredUsbAudio(
-                        audioUsbDevice,
-                        audioCamera,
-                        pendingAudioGeneration,
-                    )
-                }
+                pendingAudio?.let { scheduleDeferredUsbAudio(it.usbDevice, it.camera, it.generation) }
             }
             lastTelemetryTime = now
             droppedFrames += processingStats.getOrElse(12) { 0L }.toInt()
@@ -819,6 +842,27 @@ class UvccameraLibPreviewBackend(
     }
 
     /**
+     * Main looper. The native preview put its first frame of the session on screen: start USB
+     * audio after the usual settle delay. The telemetry poll and the fallback timer remain as
+     * backups; [loggedFirstVideoFrame] lets only one of them start it.
+     */
+    private fun onFirstVideoFramePresented(
+        usbDevice: UsbDevice,
+        camera: UVCCamera,
+        genAtPreviewStart: Long,
+        sessionStartMs: Long,
+    ) {
+        if (genAtPreviewStart != playbackGeneration.get()) return
+        if (!loggedFirstVideoFrame.compareAndSet(false, true)) return
+        Log.i(
+            logTag,
+            "playback: first video frame presented (native notification) msSinceSessionStart=" +
+                "${SystemClock.elapsedRealtime() - sessionStartMs}",
+        )
+        scheduleDeferredUsbAudio(usbDevice, camera, genAtPreviewStart)
+    }
+
+    /**
      * Posts [UsbCaptureAudioLoop] start on the main looper. Cancels the no-frame fallback once a
      * real schedule runs. Must not block the preview executor.
      */
@@ -829,15 +873,12 @@ class UvccameraLibPreviewBackend(
         delayMs: Long = AUDIO_AFTER_FIRST_FRAME_DELAY_MS,
         attempt: Int = 1,
     ) {
-        deferredAudioFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-        deferredAudioFallbackRunnable = null
-        deferredAudioRunnable?.let { mainHandler.removeCallbacks(it) }
-        deferredAudioRunnable = Runnable {
-            if (genAtPreviewStart != playbackGeneration) {
+        val start = Runnable {
+            if (genAtPreviewStart != playbackGeneration.get()) {
                 Log.i(
                     logTag,
                     "playback: deferred USB audio skipped stale gen=$genAtPreviewStart " +
-                        "current=$playbackGeneration",
+                        "current=${playbackGeneration.get()}",
                 )
                 return@Runnable
             }
@@ -880,7 +921,7 @@ class UvccameraLibPreviewBackend(
                 return@Runnable
             }
             audioLoop.setVolume(captureAudioVolumeLinear)
-            if (genAtPreviewStart != playbackGeneration || uvcCamera !== camera) {
+            if (genAtPreviewStart != playbackGeneration.get() || uvcCamera !== camera) {
                 Log.w(logTag, "playback: USB audio orphan after race gen=$genAtPreviewStart")
                 audioLoop.stop()
                 return@Runnable
@@ -898,7 +939,27 @@ class UvccameraLibPreviewBackend(
                 "playback: USB audio attached ok extraMs=${SystemClock.elapsedRealtime() - tA}",
             )
         }
-        mainHandler.postDelayed(deferredAudioRunnable!!, delayMs)
+        synchronized(deferredAudioLock) {
+            // A late call for a session already torn down must not cancel what the next one
+            // scheduled. Teardown bumps the generation and then cancels under this lock, so a
+            // start that gets past this check is still removed by it.
+            if (genAtPreviewStart != playbackGeneration.get()) return
+            cancelDeferredAudioLocked()
+            deferredAudioRunnable = start
+            mainHandler.postDelayed(start, delayMs)
+        }
+    }
+
+    /** Drops the delayed USB-audio start and its fallback, whichever are waiting. */
+    private fun cancelDeferredAudio() {
+        synchronized(deferredAudioLock) { cancelDeferredAudioLocked() }
+    }
+
+    private fun cancelDeferredAudioLocked() {
+        deferredAudioRunnable?.let { mainHandler.removeCallbacks(it) }
+        deferredAudioRunnable = null
+        deferredAudioFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        deferredAudioFallbackRunnable = null
     }
 
     /**
@@ -910,7 +971,7 @@ class UvccameraLibPreviewBackend(
         val tSession = SystemClock.elapsedRealtime()
         Log.i(
             logTag,
-            "playback: startPreviewIfReady enter gen=$playbackGeneration thread=${Thread.currentThread().name}",
+            "playback: startPreviewIfReady enter gen=${playbackGeneration.get()} thread=${Thread.currentThread().name}",
         )
         if (previewRunning && uvcCamera != null) {
             Log.i(logTag, "playback: startPreviewIfReady skip already running")
@@ -939,7 +1000,7 @@ class UvccameraLibPreviewBackend(
         }
 
         try {
-            val genAtPreviewStart = playbackGeneration
+            val genAtPreviewStart = playbackGeneration.get()
             monitorCachedUsbDevice = usbDevice
             var t1 = SystemClock.elapsedRealtime()
             val camera = uvcCamera ?: run {
@@ -1073,9 +1134,7 @@ class UvccameraLibPreviewBackend(
             }
 
             loggedFirstVideoFrame.set(false)
-            pendingAudioUsbDevice = usbDevice
-            pendingAudioCamera = camera
-            pendingAudioGeneration = genAtPreviewStart
+            pendingAudio = PendingAudio(usbDevice, camera, genAtPreviewStart)
             if (selectedFrameFormat == UVCCamera.FRAME_FORMAT_H264) {
                 camera.setPreviewFrameCallback({ frame ->
                     queueH264Frame(frame)
@@ -1096,18 +1155,8 @@ class UvccameraLibPreviewBackend(
                 camera.setPreviewFrameCallback(null, 0)
             }
 
-            t1 = SystemClock.elapsedRealtime()
-            camera.startPreview()
-            previewRunning = true
-            Log.i(logTag, "playback: startPreview native ${SystemClock.elapsedRealtime() - t1}ms")
-
-            uvcCamera = camera
-
-            deferredAudioRunnable?.let { mainHandler.removeCallbacks(it) }
-            deferredAudioFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-            deferredAudioFallbackRunnable = Runnable {
-                deferredAudioFallbackRunnable = null
-                if (genAtPreviewStart != playbackGeneration) return@Runnable
+            val fallback = Runnable {
+                if (genAtPreviewStart != playbackGeneration.get()) return@Runnable
                 if (captureAudioRef.get() != null) return@Runnable
                 if (uvcCamera !== camera) return@Runnable
                 Log.i(
@@ -1117,7 +1166,33 @@ class UvccameraLibPreviewBackend(
                 )
                 scheduleDeferredUsbAudio(usbDevice, camera, genAtPreviewStart, delayMs = 0L)
             }
-            mainHandler.postDelayed(deferredAudioFallbackRunnable!!, USB_AUDIO_FALLBACK_MS)
+            synchronized(deferredAudioLock) {
+                if (genAtPreviewStart == playbackGeneration.get()) {
+                    cancelDeferredAudioLocked()
+                    deferredAudioFallbackRunnable = fallback
+                    mainHandler.postDelayed(fallback, USB_AUDIO_FALLBACK_MS)
+                }
+            }
+
+            // Set up before startPreview so nothing here can undo what the first frame starts.
+            // H.264 is rendered here, not by the native preview, and has its own callback above.
+            if (selectedFrameFormat != UVCCamera.FRAME_FORMAT_H264) {
+                val signal = FirstFrameSignal {
+                    // A native thread made for this one call: hand over to the main looper.
+                    mainHandler.post {
+                        onFirstVideoFramePresented(usbDevice, camera, genAtPreviewStart, tSession)
+                    }
+                }
+                firstFrameSignal.getAndSet(signal)?.cancel()
+                camera.setFirstFrameListener(signal)
+            }
+
+            t1 = SystemClock.elapsedRealtime()
+            camera.startPreview()
+            previewRunning = true
+            Log.i(logTag, "playback: startPreview native ${SystemClock.elapsedRealtime() - t1}ms")
+
+            uvcCamera = camera
 
             Log.i(
                 logTag,
@@ -1171,14 +1246,10 @@ class UvccameraLibPreviewBackend(
         uvcPreviewExecutor = newPreviewExecutor()
         oldExec.shutdownNow()
 
-            playbackGeneration++
-            deferredAudioRunnable?.let { mainHandler.removeCallbacks(it) }
-            deferredAudioRunnable = null
-            deferredAudioFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-            deferredAudioFallbackRunnable = null
-            pendingAudioUsbDevice = null
-            pendingAudioCamera = null
-            pendingAudioGeneration = 0L
+            playbackGeneration.incrementAndGet()
+            firstFrameSignal.getAndSet(null)?.cancel()
+            cancelDeferredAudio()
+            pendingAudio = null
             runCatching { captureAudioRef.getAndSet(null)?.stop() }
 
         previewRunning = false
@@ -1196,17 +1267,13 @@ class UvccameraLibPreviewBackend(
 
     private fun stopUvcStreamingBody() {
         val tWhole = SystemClock.elapsedRealtime()
-        playbackGeneration++
-        deferredAudioRunnable?.let { mainHandler.removeCallbacks(it) }
-        deferredAudioRunnable = null
-        deferredAudioFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
-        deferredAudioFallbackRunnable = null
-        pendingAudioUsbDevice = null
-        pendingAudioCamera = null
-        pendingAudioGeneration = 0L
+        playbackGeneration.incrementAndGet()
+        firstFrameSignal.getAndSet(null)?.cancel()
+        cancelDeferredAudio()
+        pendingAudio = null
         Log.i(
             logTag,
-            "playback: stopUvcStreaming gen=$playbackGeneration thread=${Thread.currentThread().name}",
+            "playback: stopUvcStreaming gen=${playbackGeneration.get()} thread=${Thread.currentThread().name}",
         )
         previewRunning = false
 

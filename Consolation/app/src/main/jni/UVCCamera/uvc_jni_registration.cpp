@@ -335,6 +335,19 @@ static jint nativeSetPreviewFrameCallback(JNIEnv *env, jobject thiz,
 	RETURN(result, jint);
 }
 
+static jint nativeSetFirstFrameListener(JNIEnv *env, jobject thiz,
+	ID_TYPE id_camera, jobject jListener) {
+
+	jint result = JNI_ERR;
+	ENTER();
+	UVCCamera *camera = reinterpret_cast<UVCCamera *>(id_camera);
+	if (LIKELY(camera)) {
+		jobject listener_obj = jListener ? env->NewGlobalRef(jListener) : NULL;
+		result = camera->setFirstFrameListener(env, listener_obj);
+	}
+	RETURN(result, jint);
+}
+
 static jint nativeSetCaptureDisplay(JNIEnv *env, jobject thiz,
 	ID_TYPE id_camera, jobject jSurface) {
 
@@ -2114,6 +2127,7 @@ static JNINativeMethod methods[] = {
 
 	{ "nativeSetCaptureDisplay",		"(JLandroid/view/Surface;)I", (void *) nativeSetCaptureDisplay },
 	{ "nativeGetAndResetProcessingStats", "(J)[J", (void *) nativeGetAndResetProcessingStats },
+	{ "nativeSetFirstFrameListener",	"(JLjava/lang/Runnable;)I", (void *) nativeSetFirstFrameListener },
 
 	{ "nativeGetCtrlSupports",			"(J)J", (void *) nativeGetCtrlSupports },
 	{ "nativeGetProcSupports",			"(J)J", (void *) nativeGetProcSupports },
