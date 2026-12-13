@@ -1050,14 +1050,9 @@ class UvccameraLibPreviewBackend(
             // pick a suboptimal mode when switching only frame rate at fixed resolution.
             val minFps = fps.coerceAtLeast(1)
             val maxFps = fps
-            // 1080p60 (and similar) can exceed default isochronous budget on some USB paths; a
-            // slightly reduced bandwidth factor forces libuvc to pick a viable alt-setting after
-            // switching up from a lower frame rate.
-            val bwFactor = previewBandwidthFactor(width, height, fps)
-
             Log.i(
                 logTag,
-                "playback: negotiated target ${width}x${height}@${fps} matched=${matched != null} listed=${listed.size} bw=$bwFactor",
+                "playback: negotiated target ${width}x${height}@${fps} matched=${matched != null} listed=${listed.size}",
             )
 
             t1 = SystemClock.elapsedRealtime()
@@ -1093,7 +1088,7 @@ class UvccameraLibPreviewBackend(
                 requestedOrder
             }
             val selectedFrameFormat = selectedOrder.firstNotNullOfOrNull { format ->
-                trySetPreviewSize(camera, width, height, minFps, maxFps, fps, format, bwFactor).also {
+                trySetPreviewSize(camera, width, height, minFps, maxFps, fps, format).also {
                     if (it != null) {
                         Log.i(logTag, "playback: using requested order format ${frameFormatName(it)}")
                     }
@@ -1442,19 +1437,18 @@ class UvccameraLibPreviewBackend(
         maxFps: Int,
         fps: Int,
         frameFormat: Int,
-        bwFactor: Float,
     ): Int? {
         val t0 = SystemClock.elapsedRealtime()
         return try {
             try {
-                camera.setPreviewSize(width, height, minFps, maxFps, frameFormat, bwFactor)
+                camera.setPreviewSize(width, height, minFps, maxFps, frameFormat, UVCCamera.DEFAULT_BANDWIDTH)
             } catch (e: Exception) {
                 Log.i(
                     logTag,
                     "playback: ${frameFormatName(frameFormat)} tight fps range failed, retry 1..$fps",
                     e,
                 )
-                camera.setPreviewSize(width, height, 1, maxFps, frameFormat, bwFactor)
+                camera.setPreviewSize(width, height, 1, maxFps, frameFormat, UVCCamera.DEFAULT_BANDWIDTH)
             }
             Log.i(
                 logTag,
@@ -1701,12 +1695,6 @@ class UvccameraLibPreviewBackend(
     }
     private fun bytesToKb(bytes: Long): Double = bytes / 1024.0
 
-    /** libuvc bandwidth hint [0..1]; lower leaves headroom when stepping up to high fps at HD. */
-    private fun previewBandwidthFactor(width: Int, height: Int, fps: Int): Float {
-        val pixels = width.toLong() * height.toLong()
-        val heavy = pixels >= 1920L * 1080L && fps >= 50
-        return if (heavy) HIGH_FPS_BANDWIDTH_FACTOR else 1.0f
-    }
 
     companion object {
         private const val logTag: String = "UvcLibPreview"
@@ -1726,8 +1714,6 @@ class UvccameraLibPreviewBackend(
         /** After kernel [UVCCamera.ioctlUsbReset]; enumeration and gadget init need time to settle. */
         private const val POST_USB_RESET_SETTLE_MS = 250L
 
-        /** Used when UVC negotiate runs at 1080p50+ so MJPEG alt-settings stay within USB budget. */
-        private const val HIGH_FPS_BANDWIDTH_FACTOR = 0.85f
 
         /**
          * Brief settle after the first decoded frame so UVC isochronous streaming is active before
