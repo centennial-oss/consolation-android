@@ -229,12 +229,16 @@ uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out) {
 	out->sequence = in->sequence;
 	out->capture_time = in->capture_time;
 	out->arrival_monotonic_ns = in->arrival_monotonic_ns;
+	out->first_data_monotonic_ns = in->first_data_monotonic_ns;
+	out->last_data_monotonic_ns = in->last_data_monotonic_ns;
+	out->publish_monotonic_ns = in->publish_monotonic_ns;
 	out->source = in->source;
 	out->actual_bytes = copy_bytes;
 	out->library_frame_owner = NULL;
 	out->library_frame_slot = 0;
 	out->library_hardware_buffer = NULL;
 	out->library_hardware_buffer_stride = 0;
+	out->library_hardware_buffer_id = 0;
 	out->yuv_subsampling = 0;
 	memset(out->yuv_plane_offsets, 0, sizeof(out->yuv_plane_offsets));
 	memset(out->yuv_plane_strides, 0, sizeof(out->yuv_plane_strides));

@@ -295,6 +295,7 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
 	processingEndToEndLatencyCount(0),
 	processingEndToEndLatencyTotalNs(0),
 	processingEndToEndLatencyMaxNs(0),
+	mTimeline(),
 	processingPayloadCount(0),
 	processingPayloadTotalBytes(0),
 	processingPayloadMaxBytes(0),
@@ -316,11 +317,13 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
 	diagMjpegDecodedCount(0),
 	diagMjpegLastLuma(0),
 	streamingStartMonotonicNs(0),
-	firstFrameLogged(false) {
+	firstFrameLogged(false),
+	mFirstFrameListener(nullptr) {
 
 	ENTER();
 	pthread_cond_init(&preview_sync, NULL);
 	pthread_mutex_init(&preview_mutex, NULL);
+	pthread_mutex_init(&mTimelineMutex, NULL);
 	pthread_mutex_init(&preview_queue_mutex, NULL);
 	pthread_cond_init(&mjpeg_decode_sync, NULL);
 	pthread_mutex_init(&mjpeg_decode_mutex, NULL);
@@ -610,6 +613,9 @@ void UVCPreview::emitGpuPlanarFrame(uvc_frame_t *out, const uvc_frame_t *frame,
 	out->sequence = frame->sequence;
 	out->capture_time = frame->capture_time;
 	out->arrival_monotonic_ns = frame->arrival_monotonic_ns;
+	out->first_data_monotonic_ns = frame->first_data_monotonic_ns;
+	out->last_data_monotonic_ns = frame->last_data_monotonic_ns;
+	out->publish_monotonic_ns = frame->publish_monotonic_ns;
 	out->source = frame->source;
 	out->yuv_subsampling = subsamp;
 	out->integrity_sample_hash = 0;
@@ -656,6 +662,9 @@ void UVCPreview::mjpeg_header_put(uvc_frame_t *header) {
 	pthread_mutex_unlock(&mjpeg_decode_mutex);
 }
 
+static void park_global_ref(jobject ref);
+static void delete_parked_global_refs(JNIEnv *env);
+
 UVCPreview::~UVCPreview() {
 
 	ENTER();
@@ -688,6 +697,15 @@ UVCPreview::~UVCPreview() {
 		pthread_mutex_unlock(&capture_mutex);
 	} else if UNLIKELY(mFrameCallbackObj || mPreviewFrameCallbackObj)
 		LOGW("UVCPreview::~UVCPreview: no JNIEnv for GlobalRef cleanup");
+	{
+		jobject listener = mFirstFrameListener.exchange(nullptr);
+		if (listener && jni_env)
+			jni_env->DeleteGlobalRef(listener);
+		else if (listener)
+			park_global_ref(listener);
+		if (jni_env)
+			delete_parked_global_refs(jni_env);
+	}
 	if (attached_for_cleanup && jvm)
 		jvm->DetachCurrentThread();
 
@@ -712,6 +730,7 @@ UVCPreview::~UVCPreview() {
 	clearCaptureFrame();
 	clear_pool();
 	pthread_mutex_destroy(&preview_mutex);
+	pthread_mutex_destroy(&mTimelineMutex);
 	pthread_mutex_destroy(&preview_queue_mutex);
 	pthread_cond_destroy(&preview_sync);
 	pthread_mutex_destroy(&mjpeg_decode_mutex);
@@ -855,6 +874,146 @@ void UVCPreview::recordEndToEndLatencyTiming(uint64_t start_ns, uint64_t end_ns)
 	if (!start_ns || end_ns <= start_ns)
 		return;
 	recordEndToEndLatencyDuration(end_ns - start_ns);
+}
+
+/* When the present call (swap or post) for the frame this thread last put on
+ * screen was entered and when it returned; 0 when it presented nothing. */
+static thread_local uint64_t t_present_call_ns, t_present_return_ns;
+
+void UVCPreview::timelineAdd(TimelineSeries &series, uint64_t duration_ns) {
+	if (series.count < UVC_TIMELINE_WINDOW_SAMPLES)
+		series.sample_us[series.count] = (uint32_t)std::min<uint64_t>(
+			duration_ns / 1000ULL, UINT32_MAX);
+	series.count++;
+	series.total_ns += duration_ns;
+	if (duration_ns > series.max_ns)
+		series.max_ns = duration_ns;
+}
+
+/* The end-to-end latency above starts when the frame was complete (or, for
+ * formats without an end marker, published) and ends before the swap.  The
+ * timeline starts at the frame's first image bytes and ends when the swap or
+ * post call returned. */
+void UVCPreview::recordFrameDelivered(const uvc_frame_t *frame) {
+	const uint64_t first_ns = frame->first_data_monotonic_ns;
+	const uint64_t last_ns = frame->last_data_monotonic_ns;
+	const uint64_t publish_ns = frame->publish_monotonic_ns;
+	if (!first_ns || last_ns < first_ns || publish_ns < last_ns)
+		return;
+	pthread_mutex_lock(&mTimelineMutex);
+	timelineAdd(mTimeline[TIMELINE_RECEPTION], last_ns - first_ns);
+	timelineAdd(mTimeline[TIMELINE_BOUNDARY_WAIT], publish_ns - last_ns);
+	timelineAdd(mTimeline[TIMELINE_TRANSFER_WAIT], frame->transfer_wait_max_ns);
+	pthread_mutex_unlock(&mTimelineMutex);
+}
+
+/*
+ * Global refs that could not be deleted where they were given up, for want of
+ * a JNIEnv (a thread that failed to attach) or of anywhere to put them back.
+ * They are deleted by the next caller that has one.
+ */
+static pthread_mutex_t g_parked_refs_mutex = PTHREAD_MUTEX_INITIALIZER;
+static jobject g_parked_refs[8];
+
+static void park_global_ref(jobject ref) {
+	bool parked = false;
+	pthread_mutex_lock(&g_parked_refs_mutex);
+	for (jobject &slot : g_parked_refs) {
+		if (!slot) {
+			slot = ref;
+			parked = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_parked_refs_mutex);
+	if (UNLIKELY(!parked))
+		LOGW("first-frame listener: nowhere to park a global ref, leaked");
+}
+
+static void delete_parked_global_refs(JNIEnv *env) {
+	jobject refs[sizeof(g_parked_refs) / sizeof(g_parked_refs[0])];
+	pthread_mutex_lock(&g_parked_refs_mutex);
+	memcpy(refs, g_parked_refs, sizeof(refs));
+	memset(g_parked_refs, 0, sizeof(g_parked_refs));
+	pthread_mutex_unlock(&g_parked_refs_mutex);
+	for (jobject ref : refs) {
+		if (ref)
+			env->DeleteGlobalRef(ref);
+	}
+}
+
+void UVCPreview::setFirstFrameListener(JNIEnv *env, jobject listener_obj) {
+	jobject previous = mFirstFrameListener.exchange(listener_obj);
+	if (UNLIKELY(!env)) {
+		if (previous)
+			park_global_ref(previous);
+		return;
+	}
+	if (previous)
+		env->DeleteGlobalRef(previous);
+	delete_parked_global_refs(env);
+}
+
+/* Runs the listener and is gone.  A thread of its own, so that the thread
+ * presenting frames never enters the VM. */
+static void *first_frame_notify_thread(void *arg) {
+	jobject listener = (jobject)arg;
+	JavaVM *vm = getVM();
+	JNIEnv *env = nullptr;
+	if (LIKELY(vm && vm->AttachCurrentThread(&env, nullptr) == 0 && env)) {
+		jclass clazz = env->GetObjectClass(listener);
+		jmethodID run = clazz ? env->GetMethodID(clazz, "run", "()V") : nullptr;
+		if (LIKELY(run))
+			env->CallVoidMethod(listener, run);
+		if (env->ExceptionCheck()) {
+			env->ExceptionDescribe();
+			env->ExceptionClear();
+		}
+		if (clazz)
+			env->DeleteLocalRef(clazz);
+		env->DeleteGlobalRef(listener);
+		vm->DetachCurrentThread();
+	} else {
+		LOGW("first-frame listener: could not attach to the VM");
+		park_global_ref(listener);
+	}
+	return NULL;
+}
+
+void UVCPreview::notifyFirstFramePresented() {
+	jobject listener = mFirstFrameListener.exchange(nullptr);
+	if (!listener)
+		return;
+	pthread_t thread;
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	const int err = pthread_create(&thread, &attr, first_frame_notify_thread, listener);
+	pthread_attr_destroy(&attr);
+	if (UNLIKELY(err)) {
+		/* Put it back: the next frame tries again. */
+		jobject expected = nullptr;
+		LOGW("first-frame listener: pthread_create failed err=%d", err);
+		if (!mFirstFrameListener.compare_exchange_strong(expected, listener))
+			park_global_ref(listener);	/* replaced meanwhile */
+	}
+}
+
+void UVCPreview::recordFramePresented(const uvc_frame_t *frame) {
+	if (UNLIKELY(mFirstFrameListener.load(std::memory_order_relaxed) != nullptr))
+		notifyFirstFramePresented();
+	const uint64_t call_ns = t_present_call_ns;
+	const uint64_t return_ns = t_present_return_ns;
+	const uint64_t first_ns = frame->first_data_monotonic_ns;
+	t_present_call_ns = 0;
+	t_present_return_ns = 0;
+	if (!first_ns || return_ns < first_ns)
+		return;
+	pthread_mutex_lock(&mTimelineMutex);
+	timelineAdd(mTimeline[TIMELINE_CAPTURE_TO_PRESENT], return_ns - first_ns);
+	if (call_ns && return_ns >= call_ns)
+		timelineAdd(mTimeline[TIMELINE_PRESENT_CALL], return_ns - call_ns);
+	pthread_mutex_unlock(&mTimelineMutex);
 }
 
 void UVCPreview::recordPayloadBytes(size_t bytes) {
@@ -1052,6 +1211,47 @@ void UVCPreview::getAndResetProcessingStats(uint64_t stats[UVC_PROCESSING_STATS_
 	stats[27] = stream_published_count;
 	stats[28] = stream_dropped_before_cb_count;
 	stats[29] = stream_is_isochronous ? 1 : 0;
+	{
+		/* Taken whole under the lock; the sorting happens here, on the
+		 * thread asking for the stats. */
+		static_assert(30 + 6 * TIMELINE_SERIES_COUNT == UVC_PROCESSING_STATS_COUNT,
+			"timeline stats slots");
+		TimelineSeries window[TIMELINE_SERIES_COUNT];
+		pthread_mutex_lock(&mTimelineMutex);
+		memcpy(window, mTimeline, sizeof(window));
+		for (TimelineSeries &series : mTimeline) {
+			series.count = 0;
+			series.total_ns = 0;
+			series.max_ns = 0;
+		}
+		pthread_mutex_unlock(&mTimelineMutex);
+		for (int i = 0; i < TIMELINE_SERIES_COUNT; i++) {
+			TimelineSeries &series = window[i];
+			uint64_t *out = stats + 30 + 6 * i;
+			const uint32_t n = std::min<uint32_t>(series.count,
+				UVC_TIMELINE_WINDOW_SAMPLES);
+			const auto percentile = [&series, n](uint32_t pct) -> uint64_t {
+				/* nearest rank */
+				const uint32_t rank = (n * pct + 99) / 100;
+				return (uint64_t)series.sample_us[rank ? rank - 1 : 0] * 1000ULL;
+			};
+			out[0] = series.count;	/* 0: nothing measured, the rest means nothing */
+			if (!n) {
+				out[1] = out[2] = out[3] = out[4] = out[5] = 0;
+				continue;
+			}
+			qsort(series.sample_us, n, sizeof(series.sample_us[0]),
+				[](const void *a, const void *b) -> int {
+					const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+					return (x > y) - (x < y);
+				});
+			out[1] = series.total_ns / series.count;
+			out[2] = series.max_ns;
+			out[3] = percentile(50);
+			out[4] = percentile(95);
+			out[5] = percentile(99);
+		}
+	}
 }
 
 int UVCPreview::setPreviewSize(int width, int height, int min_fps, int max_fps, int mode, float bandwidth) {
@@ -1393,6 +1593,11 @@ bool UVCPreview::admitFrame(uvc_frame_t *frame) {
 					(uint64_t)(frame->sequence - last_seq - 1U),
 					std::memory_order_relaxed);
 			}
+			/* A frame the publish callback declined comes round again. */
+			if (frame->sequence != last_seq)
+				recordFrameDelivered(frame);
+		} else {
+			recordFrameDelivered(frame);
 		}
 		processingUvcSeqState.store(
 			UVC_SEQ_STATE_VALID_BIT | (uint64_t)frame->sequence,
@@ -1486,10 +1691,15 @@ void UVCPreview::uvc_preview_assembly_hook(const uvc_assembly_event_t *event, vo
 	if (event->type == UVC_ASSEMBLY_PROGRESS) {
 		notable = live.gen != event->generation || event->complete
 			|| event->bytes >= live.wake_bytes;
-		if (live.gen != event->generation)
-			live.gen_start_ns = processing_now_ns();
+		if (live.gen != event->generation) {
+			const uint32_t at = live.starts_next++ % 8u;
+			live.starts[at].gen = event->generation;
+			live.starts[at].start_ns = processing_now_ns();
+		}
 		live.gen = event->generation;
 		live.data = event->data;
+		live.owner = event->owner;
+		live.slot = event->slot;
 		live.bytes = event->bytes;
 		live.complete = event->complete != 0;
 	} else {
@@ -1551,6 +1761,8 @@ void UVCPreview::uvc_preview_frame_callback(uvc_frame_t *frame, void *vptr_args)
 						&& frame->arrival_monotonic_ns)
 					preview->recordEndToEndLatencyTiming(frame->arrival_monotonic_ns,
 						preview_ready_ns);
+				if (preview_rendered)
+					preview->recordFramePresented(frame);
 
 				uvc_frame_t *rgbx = preview->convertPreviewFrameToRgbx(frame);
 				if (LIKELY(rgbx)) {
@@ -1564,6 +1776,7 @@ void UVCPreview::uvc_preview_frame_callback(uvc_frame_t *frame, void *vptr_args)
 							if (frame->arrival_monotonic_ns)
 								preview->recordEndToEndLatencyTiming(
 									frame->arrival_monotonic_ns, t_end);
+							preview->recordFramePresented(frame);
 						}
 						pthread_mutex_unlock(&preview->preview_mutex);
 					}
@@ -1584,6 +1797,8 @@ void UVCPreview::uvc_preview_frame_callback(uvc_frame_t *frame, void *vptr_args)
 					&& frame->arrival_monotonic_ns)
 				preview->recordEndToEndLatencyTiming(frame->arrival_monotonic_ns,
 					preview_ready_ns);
+			if (preview_rendered)
+				preview->recordFramePresented(frame);
 
 			if (preview_rendered) {
 				if (!has_preview_callback && !has_capture_consumers)
@@ -1632,6 +1847,9 @@ uvc_frame_t *UVCPreview::createFrameNotification(uvc_frame_t *frame) {
 	notification->sequence = frame->sequence;
 	notification->capture_time = frame->capture_time;
 	notification->arrival_monotonic_ns = frame->arrival_monotonic_ns;
+	notification->first_data_monotonic_ns = frame->first_data_monotonic_ns;
+	notification->last_data_monotonic_ns = frame->last_data_monotonic_ns;
+	notification->publish_monotonic_ns = frame->publish_monotonic_ns;
 	notification->source = frame->source;
 	notification->actual_bytes = notification->data ? 1 : 0;
 	return notification;
@@ -1802,8 +2020,25 @@ void UVCPreview::do_mjpeg_decode() {
 				}
 			}
 		}
-		if (!streamDecodeComplete(frame))
+		if (!streamDecodeComplete(frame)) {
+			/* A frame that was complete before this thread ever looked at
+			 * it never went through the incremental decoder, so nothing has
+			 * counted what the render before it cost.  It is the costliest
+			 * case: all of its decoding is still to do. */
+			const bool missed = mStream.missed && mMergedRender && !mPlacement.pinned;
+			const uint64_t overlap_ns = missed ? placementTakeOverlap(frame) : 0;
+			const size_t bytes = frame->actual_bytes;
+			if (missed)
+				mPlacement.render_ns = 0;
+			const uint64_t t_whole = processing_now_ns();
 			decodeWholeMjpegFrame(frame);
+			if (missed) {
+				const uint64_t whole_ns = processing_now_ns() - t_whole;
+				const uint64_t decode_ns = whole_ns > mPlacement.render_ns
+					? whole_ns - mPlacement.render_ns : 0;
+				placementCount(placementLoss(decode_ns, bytes, overlap_ns));
+			}
+		}
 		perfHintReport(mStream.work_ns + (processing_now_ns() - t_frame));
 		mStream.work_ns = 0;
 		uvc_frame_release(frame);
@@ -1903,11 +2138,22 @@ void UVCPreview::streamDecodeReleaseOutput(bool unlock_only) {
 	}
 }
 
+/* Done reading the assembly memory of the current generation: libuvc may
+ * reuse it once nothing else holds it. */
+void UVCPreview::streamDecodeUnpin() {
+	if (!mStream.pinned)
+		return;
+	mStream.pinned = false;
+	uvc_assembly_release(mStream.pin_owner, mStream.pin_slot);
+	mStream.pin_owner = NULL;
+}
+
 /* Drop whatever is in progress.  The generation stays recorded as dead so
  * late progress reports for it do not restart the decode. */
 void UVCPreview::streamDecodeAbort() {
 	if (mStream.dec && mStream.active)
 		uvc_mjpeg_stream_abort(mStream.dec);
+	streamDecodeUnpin();
 	streamDecodeReleaseOutput(false);
 	mStream.active = false;
 	mStream.done = false;
@@ -1989,7 +2235,7 @@ void UVCPreview::streamDecodeAdvance(size_t bytes, bool no_more_data) {
 /* Follow the frame the USB thread is assembling. */
 void UVCPreview::streamDecodeFollow(const LiveAssembly &live) {
 	if (!mStream.dec || !mStreamDecodeEnabled || !mGpuPlanarEnabled) {
-		if (mStream.active || mStream.out)
+		if (mStream.active || mStream.out || mStream.pinned)
 			streamDecodeAbort();
 		return;
 	}
@@ -2009,6 +2255,17 @@ void UVCPreview::streamDecodeFollow(const LiveAssembly &live) {
 		mStream.dead = false;
 		mStream.work_ns = 0;
 		mStream.fed = 0;
+		/* Hold the memory for as long as it is read from here: without the
+		 * reference libuvc is free to start another frame in it the moment
+		 * this one is discarded, or published and dropped by its consumers.
+		 * Refused means that has already happened. */
+		if (!uvc_assembly_retain(live.owner, live.slot, live.gen)) {
+			mStream.dead = true;
+			return;
+		}
+		mStream.pinned = true;
+		mStream.pin_owner = live.owner;
+		mStream.pin_slot = live.slot;
 		uvc_mjpeg_stream_begin(mStream.dec, live.data, (uint32_t)frameWidth,
 			(uint32_t)frameHeight);
 		mStream.active = true;
@@ -2022,15 +2279,17 @@ void UVCPreview::streamDecodeFollow(const LiveAssembly &live) {
 /* `frame` was published.  If it is the one decode-ahead has been working on,
  * finish it (often there is nothing left to do) and present it. */
 bool UVCPreview::streamDecodeComplete(uvc_frame_t *frame) {
+	mStream.missed = false;
 	if (!mStream.dec || !frame->assembly_generation
 			|| mStream.gen != frame->assembly_generation) {
 		/* Not ours: it never reported progress, or the decode thread has not
 		 * looked at it yet.  Make sure nothing stale is still held. */
-		if (mStream.active || mStream.out)
+		if (mStream.active || mStream.out || mStream.pinned)
 			streamDecodeAbort();
 		if (frame->assembly_generation) {
 			mStream.gen = frame->assembly_generation;
 			mStream.dead = true;
+			mStream.missed = mStream.dec && mStreamDecodeEnabled && mGpuPlanarEnabled;
 		}
 		return false;
 	}
@@ -2042,6 +2301,8 @@ bool UVCPreview::streamDecodeComplete(uvc_frame_t *frame) {
 		streamDecodeAbort();
 		return false;
 	}
+	/* `frame` is that same memory and carries its own reference. */
+	streamDecodeUnpin();
 
 	/* What was left to decode once the whole frame was in, and how long it took. */
 	uint64_t tail_ns = 0;
@@ -2100,35 +2361,60 @@ void UVCPreview::deliverPlanarFrame(uvc_frame_t *frame) {
 	if (mPlacement.pinned)
 		return;
 	const uint64_t t_end = processing_now_ns();
+	mPlacement.render_ns = t_end - t_begin;
+	/* The next frame dequeued is charged with this, if it had begun to
+	 * arrive before the render finished: placementTakeOverlap(). */
+	mPlacement.render_begin_ns = t_begin;
+	mPlacement.render_end_ns = t_end;
+}
 
-	/* Had the next frame begun to arrive before that finished?  From then
-	 * on this thread should have been decoding it. */
+/* Had `frame` begun to arrive before the latest render finished?  From then on
+ * this thread should have been decoding it.  The frame's own start is used,
+ * not the newest assembly's: by now a later frame may be the one arriving. */
+uint64_t UVCPreview::placementTakeOverlap(const uvc_frame_t *frame) {
+	const uint64_t begin_ns = mPlacement.render_begin_ns;
+	const uint64_t end_ns = mPlacement.render_end_ns;
+	mPlacement.render_end_ns = 0;
+	const uint32_t gen = frame->assembly_generation;
+	if (!end_ns || !gen)
+		return 0;
+
+	uint64_t start_ns = 0;
 	pthread_mutex_lock(&mjpeg_decode_mutex);
-	const uint32_t next_gen = mLive.gen;
-	const uint64_t next_start_ns = mLive.gen_start_ns;
-	pthread_mutex_unlock(&mjpeg_decode_mutex);
-	mPlacement.overlap_gen = 0;
-	if (next_gen && next_gen != mStream.gen && next_start_ns && next_start_ns < t_end) {
-		mPlacement.overlap_gen = next_gen;
-		mPlacement.overlap_ns = t_end - (next_start_ns > t_begin ? next_start_ns : t_begin);
+	for (uint32_t i = 0; i < 8u; i++) {
+		if (mLive.starts[i].gen == gen) {
+			start_ns = mLive.starts[i].start_ns;
+			break;
+		}
 	}
+	pthread_mutex_unlock(&mjpeg_decode_mutex);
+	if (!start_ns || start_ns >= end_ns)
+		return 0;
+	return end_ns - (start_ns > begin_ns ? start_ns : begin_ns);
+}
+
+/* The frame was late by the decoding it was behind on.  Rendering its
+ * predecessor can only account for as much of that as the render kept this
+ * thread from it; the rest it would have been behind by anyway. */
+uint64_t UVCPreview::placementLoss(uint64_t tail_ns, size_t tail_bytes, uint64_t overlap_ns) {
+	if (!overlap_ns || tail_bytes <= PLACEMENT_TAIL_ALLOWANCE)
+		return 0;
+	const uint64_t behind_ns = tail_ns * (tail_bytes - PLACEMENT_TAIL_ALLOWANCE) / tail_bytes;
+	return behind_ns < overlap_ns ? behind_ns : overlap_ns;
 }
 
 void UVCPreview::notePlacementCost(const uvc_frame_t *frame, uint64_t tail_ns, size_t tail_bytes) {
 	if (!mMergedRender || mPlacement.pinned)
 		return;
 
-	/* The frame was late by the decoding it was behind on.  Rendering its
-	 * predecessor can only account for as much of that as the render kept
-	 * this thread from it; the rest it would have been behind by anyway. */
-	if (mPlacement.overlap_gen && mPlacement.overlap_gen == frame->assembly_generation
-			&& tail_bytes > PLACEMENT_TAIL_ALLOWANCE) {
-		const uint64_t behind_ns =
-			tail_ns * (tail_bytes - PLACEMENT_TAIL_ALLOWANCE) / tail_bytes;
-		mPlacement.lost_ns += behind_ns < mPlacement.overlap_ns
-			? behind_ns : mPlacement.overlap_ns;
-	}
-	mPlacement.overlap_gen = 0;
+	placementCount(placementLoss(tail_ns, tail_bytes, placementTakeOverlap(frame)));
+}
+
+void UVCPreview::placementCount(uint64_t lost_ns) {
+	if (!mMergedRender || mPlacement.pinned)
+		return;
+
+	mPlacement.lost_ns += lost_ns;
 	if (++mPlacement.frames < PLACEMENT_WINDOW_FRAMES)
 		return;
 
@@ -2261,6 +2547,8 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 	uint64_t *frame_ready_ns, uint64_t *surface_wait_ns) {
 	bool rendered = false;
 
+	t_present_call_ns = 0;
+	t_present_return_ns = 0;
 	pthread_mutex_lock(window_mutex);
 	ANativeWindow *target = *window;
 	if (LIKELY(target)) {
@@ -2281,6 +2569,8 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 			if (frame->frame_format != UVC_FRAME_FORMAT_MJPEG
 					&& mGpuPreviewRenderer->render(frame, target, frame_ready_ns)) {
 				rendered = true;
+				t_present_call_ns = frame_ready_ns ? *frame_ready_ns : 0;
+				t_present_return_ns = mGpuPreviewRenderer->lastSwapReturnNs();
 				pthread_mutex_unlock(window_mutex);
 				return rendered;
 			}
@@ -2301,6 +2591,8 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 							&& mGpuPreviewRenderer->render(mMjpegPreviewYuvFrame,
 								target, frame_ready_ns))) {
 						rendered = true;
+						t_present_call_ns = frame_ready_ns ? *frame_ready_ns : 0;
+						t_present_return_ns = mGpuPreviewRenderer->lastSwapReturnNs();
 						pthread_mutex_unlock(window_mutex);
 						return rendered;
 					}
@@ -2380,7 +2672,12 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 				if (rendered && frame_ready_ns)
 					*frame_ready_ns = processing_now_ns();
 			}
+			const uint64_t post_call_ns = rendered ? processing_now_ns() : 0;
 			ANativeWindow_unlockAndPost(target);
+			if (rendered) {
+				t_present_call_ns = post_call_ns;
+				t_present_return_ns = processing_now_ns();
+			}
 		}
 	}
 	pthread_mutex_unlock(window_mutex);
@@ -2431,6 +2728,9 @@ uvc_frame_t *UVCPreview::convertPreviewFrameToRgbx(uvc_frame_t *frame) {
 		return NULL;
 	}
 	rgbx->arrival_monotonic_ns = frame->arrival_monotonic_ns;
+	rgbx->first_data_monotonic_ns = frame->first_data_monotonic_ns;
+	rgbx->last_data_monotonic_ns = frame->last_data_monotonic_ns;
+	rgbx->publish_monotonic_ns = frame->publish_monotonic_ns;
 	if (frame->frame_format == UVC_FRAME_FORMAT_MJPEG) {
 		recordMjpegDecodedVisualSample(frame->sequence, frame->actual_bytes,
 			(const uint8_t *)rgbx->data, rgbx->step, rgbx->width, rgbx->height);
@@ -2581,6 +2881,8 @@ void UVCPreview::presentPlanarFrame(uvc_frame_t *frame) {
 	const bool rendered = renderFrameDirectToSurface(frame,
 		&mPreviewWindow, &preview_mutex, &frame_ready_ns,
 		&surface_wait_ns);
+	if (rendered)
+		recordFramePresented(frame);
 	{
 		/* Per-path render cost (upload+draw+swap), logged every
 		 * 600 frames so the zero-copy path can be A/B'd on device. */
@@ -2777,6 +3079,8 @@ int copyToSurface(uvc_frame_t *frame, ANativeWindow **window,
 	uint64_t *frame_ready_ns, uint64_t *surface_wait_ns) {
 	// ENTER();
 	int result = 0;
+	t_present_call_ns = 0;
+	t_present_return_ns = 0;
 	if (LIKELY(*window)) {
 		ANativeWindow_Buffer buffer;
 		const uint64_t lock_start_ns = processing_now_ns();
@@ -2800,9 +3104,12 @@ int copyToSurface(uvc_frame_t *frame, ANativeWindow **window,
 			const int transfer_h =
 				std::min((int) frame->height, buffer.height);
 			copyFrame(src, dest, w, transfer_h, src_step, dest_step);
+			const uint64_t post_call_ns = processing_now_ns();
 			if (frame_ready_ns)
-				*frame_ready_ns = processing_now_ns();
+				*frame_ready_ns = post_call_ns;
 			ANativeWindow_unlockAndPost(*window);
+			t_present_call_ns = post_call_ns;
+			t_present_return_ns = processing_now_ns();
 		} else {
 			result = -1;
 		}
@@ -2841,6 +3148,7 @@ uvc_frame_t *UVCPreview::draw_preview_one(uvc_frame_t *frame, ANativeWindow **wi
 						if (frame->arrival_monotonic_ns)
 							recordEndToEndLatencyTiming(frame->arrival_monotonic_ns,
 								t_end);
+						recordFramePresented(frame);
 					}
 					pthread_mutex_unlock(&preview_mutex);
 				} else {
@@ -2858,6 +3166,7 @@ uvc_frame_t *UVCPreview::draw_preview_one(uvc_frame_t *frame, ANativeWindow **wi
 				recordSurfaceCopyTiming(t_end - t_copy);
 				if (frame->arrival_monotonic_ns)
 					recordEndToEndLatencyTiming(frame->arrival_monotonic_ns, t_end);
+				recordFramePresented(frame);
 			}
 			pthread_mutex_unlock(&preview_mutex);
 		}

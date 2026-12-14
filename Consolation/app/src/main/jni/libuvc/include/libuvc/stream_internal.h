@@ -31,8 +31,15 @@ int _uvc_mjpeg_payload_after_eoi(uvc_stream_handle_t *strmh, uint8_t header_info
 void _uvc_mjpeg_scan_reset(uvc_stream_handle_t *strmh);
 /* Report bytes appended to the frame under assembly (USB thread). */
 void _uvc_asm_report(uvc_stream_handle_t *strmh, int complete);
-/* The frame under assembly is being dropped: tell the listener, close it. */
-void _uvc_asm_discard(uvc_stream_handle_t *strmh);
+/* The frame under assembly (in pool slot `slot`) is being dropped: tell the
+ * listener, close it. */
+void _uvc_asm_discard(uvc_stream_handle_t *strmh, uint32_t slot);
+/* Pool slot `slot` now holds / no longer holds the frame of `generation`
+ * (0 = none) as far as uvc_assembly_retain() is concerned.  Dropping it from
+ * the slot being assembled into moves assembly off that slot if a reader
+ * still holds it. */
+void _uvc_stream_slot_generation(uvc_stream_handle_t *strmh, uint32_t slot,
+		uint32_t generation);
 void _uvc_diag_mjpeg_drop(uvc_stream_handle_t *strmh, const char *reason);
 void _uvc_diag_mjpeg_publish(uvc_stream_handle_t *strmh, const char *reason);
 void _uvc_diag_mjpeg_log_stream_start(const uvc_stream_ctrl_t *ctrl,

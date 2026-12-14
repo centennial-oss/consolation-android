@@ -44,6 +44,17 @@
 #if LIBUVC_NUM_ISO_TRANSFER_BUFS > LIBUVC_MAX_TRANSFER_BUFS
 #error "LIBUVC_NUM_ISO_TRANSFER_BUFS cannot exceed LIBUVC_MAX_TRANSFER_BUFS array capacity"
 #endif
+/*
+ * Which alternate setting to stream on.  1 (the default): the one with the
+ * most bytes per service interval, whatever the device said it needs
+ * (dwMaxPayloadTransferSize).  0: the smallest one that still carries that,
+ * the largest if none does.
+ *
+ * The bandwidth_factor of uvc_start_streaming_bandwidth() scales the need and
+ * so only has a say under 0.  Under 1 it changes nothing but the "required"
+ * figure in the logs: asking for less than the device needs does not make
+ * the largest setting any smaller.
+ */
 #ifndef LIBUVC_ISO_PREFER_MAX_PACKET_SIZE
 #define LIBUVC_ISO_PREFER_MAX_PACKET_SIZE 1
 #endif
@@ -328,12 +339,19 @@ static unsigned int _uvc_iso_host_packet_cap(uvc_stream_handle_t *strmh) {
 	 if (LIKELY(data_len > 0)) {
 		 strmh->first_video_payload_received = 1;
 		 _uvc_diag_first_payload(strmh, data_len, "iso");
+		 if (UNLIKELY(!strmh->outbuf)) {
+			 /* The frame before this one was published or dropped at this
+			  * packet's header and no pool slot was free to start the next. */
+			 _uvc_diag_mjpeg_drop(strmh, "slot-exhausted");
+			 return;
+		 }
 		 if (LIKELY(strmh->got_bytes + data_len <= strmh->size_buf)) {
 #if UVC_RUNTIME_DIAG_ENABLED
 			 _uvc_diag_iso_payload_bytes(strmh, payload + header_len, data_len);
 #endif
 			 memcpy(strmh->outbuf + strmh->got_bytes, payload + header_len, data_len);
 			 strmh->got_bytes += data_len;
+			 _uvc_note_frame_data(strmh);
 			 if (_uvc_mjpeg_note_payload_append(strmh)) {
 				 _uvc_mjpeg_publish_on_eoi(strmh, header_info, "iso-eoi");
 				 return;
@@ -491,6 +509,8 @@ static size_t _uvc_iso_merged_split(const uvc_stream_handle_t *strmh,
 	 const struct libusb_endpoint_descriptor *selected_endpoint = NULL;
 	 unsigned int selected_packet_size = 0;
 	 unsigned int packet_cap;
+	 /* Non-zero once the host has refused a setting of this size. */
+	 unsigned int below_packet_size = 0;
 	 uint32_t required_payload_size;
 	 int selected_satisfies_required = 0;
 	 int altsetting_id;
@@ -505,6 +525,11 @@ static size_t _uvc_iso_merged_split(const uvc_stream_handle_t *strmh,
 	 required_payload_size = _uvc_iso_required_payload_size(strmh, bandwidth_factor);
 	 packet_cap = _uvc_iso_host_packet_cap(strmh);
  
+select_altsetting:
+	 selected_altsetting = NULL;
+	 selected_endpoint = NULL;
+	 selected_packet_size = 0;
+	 selected_satisfies_required = 0;
 	 for (altsetting_id = 0; altsetting_id < interface->num_altsetting; ++altsetting_id) {
 		 const struct libusb_interface_descriptor *altsetting =
 			 interface->altsetting + altsetting_id;
@@ -519,16 +544,23 @@ static size_t _uvc_iso_merged_split(const uvc_stream_handle_t *strmh,
 		 if (!packet_size)
 			 continue;
 
-		 UVC_HOSTCAP_LOGI("libuvc iso-alt alt=%u ep=0x%02x packet_size=%u "
-			 "wMaxPacketSize=0x%04x interval=%u required=%u cap=%u",
-			 (unsigned)altsetting->bAlternateSetting,
-			 (unsigned)endpoint->bEndpointAddress,
-			 packet_size,
-			 (unsigned)endpoint->wMaxPacketSize,
-			 (unsigned)endpoint->bInterval,
-			 (unsigned)required_payload_size,
-			 packet_cap);
+		 if (!below_packet_size)
+			 UVC_HOSTCAP_LOGI("libuvc iso-alt alt=%u ep=0x%02x packet_size=%u "
+				 "wMaxPacketSize=0x%04x interval=%u required=%u cap=%u",
+				 (unsigned)altsetting->bAlternateSetting,
+				 (unsigned)endpoint->bEndpointAddress,
+				 packet_size,
+				 (unsigned)endpoint->wMaxPacketSize,
+				 (unsigned)endpoint->bInterval,
+				 (unsigned)required_payload_size,
+				 packet_cap);
 		 if (packet_cap && packet_size > packet_cap)
+			 continue;
+		 /* Fallback round: only settings smaller than the refused one that
+		  * still carry what the device asked for. */
+		 if (below_packet_size
+				 && (packet_size >= below_packet_size
+					 || packet_size < strmh->cur_ctrl.dwMaxPayloadTransferSize))
 			 continue;
  
 #if LIBUVC_ISO_PREFER_MAX_PACKET_SIZE
@@ -539,7 +571,15 @@ static size_t _uvc_iso_merged_split(const uvc_stream_handle_t *strmh,
 			 selected_satisfies_required = packet_size >= required_payload_size;
 		 }
 #else
-		 if (!selected_altsetting
+		 if (below_packet_size) {
+			 /* After a refusal, walk down from the refused size. */
+			 if (!selected_altsetting || packet_size > selected_packet_size) {
+				 selected_altsetting = altsetting;
+				 selected_endpoint = endpoint;
+				 selected_packet_size = packet_size;
+				 selected_satisfies_required = packet_size >= required_payload_size;
+			 }
+		 } else if (!selected_altsetting
 				 || (!selected_satisfies_required && packet_size > selected_packet_size)
 				 || (selected_satisfies_required && packet_size >= required_payload_size
 					 && packet_size < selected_packet_size)) {
@@ -553,22 +593,42 @@ static size_t _uvc_iso_merged_split(const uvc_stream_handle_t *strmh,
 	 }
  
 	 if (UNLIKELY(!selected_altsetting || !selected_endpoint)) {
+		 if (below_packet_size) {
+			 UVC_HOSTCAP_LOGI("libuvc iso: no smaller alt setting carries the "
+				 "payload size the device asked for %u; giving up",
+				 (unsigned)strmh->cur_ctrl.dwMaxPayloadTransferSize);
+			 return UVC_ERROR_IO;
+		 }
 		 UVC_DEBUG("no usable isochronous IN endpoint found");
 		 return UVC_ERROR_NOT_SUPPORTED;
 	 }
  
 	 if (UNLIKELY(selected_packet_size < required_payload_size)) {
-		 UVC_DEBUG("using largest ISO endpoint packet size %u below requested payload size %u",
+		 UVC_HOSTCAP_LOGI("libuvc iso: largest usable packet size %u is below the "
+			 "payload size the device asked for %u",
 			 selected_packet_size, (unsigned)required_payload_size);
 	 }
  
 	 usb_ret = libusb_set_interface_alt_setting(strmh->devh->usb_devh,
 		 strmh->stream_if->bInterfaceNumber, selected_altsetting->bAlternateSetting);
 	 if (UNLIKELY(usb_ret != LIBUSB_SUCCESS)) {
-		 UVC_DEBUG("libusb_set_interface_alt_setting(%u) failed: %d",
-			 (unsigned)selected_altsetting->bAlternateSetting, usb_ret);
-		 return UVC_ERROR_IO;
+		 UVC_HOSTCAP_LOGI("libuvc iso: host refused alt=%u packet_size=%u (%d)",
+			 (unsigned)selected_altsetting->bAlternateSetting,
+			 selected_packet_size, usb_ret);
+		 if (usb_ret == LIBUSB_ERROR_NO_DEVICE)
+			 return UVC_ERROR_NO_DEVICE;
+		 /* The host could not reserve the bus time (libusb does not say so
+		  * precisely, so any refusal but an unplug counts).  Try the next
+		  * setting down, never one too small for the negotiated format: a
+		  * setting below dwMaxPayloadTransferSize would trade a clean failure
+		  * for damaged frames. */
+		 below_packet_size = selected_packet_size;
+		 goto select_altsetting;
 	 }
+	 if (below_packet_size)
+		 UVC_HOSTCAP_LOGI("libuvc iso: fell back to alt=%u packet_size=%u",
+			 (unsigned)selected_altsetting->bAlternateSetting,
+			 selected_packet_size);
  
 	 strmh->diag_selected_altsetting = selected_altsetting->bAlternateSetting;
 	 strmh->iso_txn_size = ((selected_endpoint->wMaxPacketSize >> 11) & 0x03)
@@ -576,11 +636,13 @@ static size_t _uvc_iso_merged_split(const uvc_stream_handle_t *strmh,
 	 strmh->diag_iso_demerged = 0;
 	 strmh->num_transfer_bufs = LIBUVC_NUM_ISO_TRANSFER_BUFS;
 	 UVC_HOSTCAP_LOGI("libuvc iso-selected alt=%u ep=0x%02x packet_size=%u "
-		 "required=%u prefer_max=%u",
+		 "interval=%u required=%u sufficient=%d prefer_max=%u",
 		 (unsigned)selected_altsetting->bAlternateSetting,
 		 (unsigned)selected_endpoint->bEndpointAddress,
 		 selected_packet_size,
+		 (unsigned)selected_endpoint->bInterval,
 		 (unsigned)required_payload_size,
+		 selected_satisfies_required,
 		 (unsigned)LIBUVC_ISO_PREFER_MAX_PACKET_SIZE);
  
 	 for (transfer_id = 0; transfer_id < (int)strmh->num_transfer_bufs; ++transfer_id) {

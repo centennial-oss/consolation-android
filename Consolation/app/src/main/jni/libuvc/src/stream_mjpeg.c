@@ -209,6 +209,7 @@ void _uvc_asm_report(uvc_stream_handle_t *strmh, int complete) {
 		strmh->asm_reported_bytes = 0;
 		if (!++strmh->asm_gen)
 			strmh->asm_gen = 1;	/* 0 means "no generation" */
+		_uvc_stream_slot_generation(strmh, strmh->out_slot, strmh->asm_gen);
 	}
 
 	if (!complete && strmh->got_bytes == strmh->asm_reported_bytes)
@@ -220,15 +221,19 @@ void _uvc_asm_report(uvc_stream_handle_t *strmh, int complete) {
 	ev.data = strmh->outbuf;
 	ev.bytes = strmh->got_bytes;
 	ev.complete = complete ? 1 : 0;
+	ev.owner = strmh;
+	ev.slot = strmh->out_slot;
 	strmh->assembly_cb(&ev, strmh->usb_cb_user_ptr);
 }
 
-void _uvc_asm_discard(uvc_stream_handle_t *strmh) {
+void _uvc_asm_discard(uvc_stream_handle_t *strmh, uint32_t slot) {
 	uvc_assembly_event_t ev;
 
 	if (!strmh->asm_open)
 		return;
 	strmh->asm_open = 0;
+	/* No new reader from here on; one already reading keeps the slot. */
+	_uvc_stream_slot_generation(strmh, slot, 0);
 	if (!strmh->assembly_cb)
 		return;
 
@@ -237,6 +242,8 @@ void _uvc_asm_discard(uvc_stream_handle_t *strmh) {
 	ev.data = NULL;
 	ev.bytes = 0;
 	ev.complete = 0;
+	ev.owner = NULL;
+	ev.slot = 0;
 	strmh->assembly_cb(&ev, strmh->usb_cb_user_ptr);
 }
 

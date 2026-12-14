@@ -51,6 +51,12 @@ interface UsbVideoPreviewBackend : PreviewRenderer {
     fun getTelemetry(): org.centennialoss.consolation.core.telemetry.TelemetrySnapshot
 
     /**
+     * Whether to measure the per-frame timings of [getTelemetry] (reception, boundary wait,
+     * capture to present and the like). Off until asked for; they read as unknown while off.
+     */
+    fun setFrameTimelineEnabled(enabled: Boolean) = Unit
+
+    /**
      * `true` once the first preview frame has been produced for the current open stream; `false`
      * during the initial black / pipeline startup. Used to avoid spurious low-FPS UI.
      */

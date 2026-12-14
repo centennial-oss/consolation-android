@@ -66,7 +66,7 @@ public class UVCCamera {
 	public static final int PIXEL_FORMAT_RGBX = 3;
 	public static final int PIXEL_FORMAT_YUV420SP = 4;
 	public static final int PIXEL_FORMAT_NV21 = 5;		// = YVU420SemiPlanar
-	public static final int PROCESSING_STATS_COUNT = 30;
+	public static final int PROCESSING_STATS_COUNT = 60;
 
 	//--------------------------------------------------------------------------------
     public static final int	CTRL_SCANNING		= 0x00000001;	// D0:  Scanning Mode
@@ -518,6 +518,28 @@ public class UVCCamera {
 	public synchronized void setPreviewFrameCallback(final IFrameCallback callback, final int pixelFormat) {
 		if (mNativePtr != 0) {
 			nativeSetPreviewFrameCallback(mNativePtr, callback, pixelFormat);
+		}
+	}
+
+	/**
+	 * Run {@code listener} once, when the first frame after this call has been put on screen by
+	 * the native preview. It runs on a thread of its own, not on one that handles frames, and is
+	 * then dropped. Pass null to clear. H.264 preview is rendered by the app and never fires it.
+	 */
+	public synchronized void setFirstFrameListener(final Runnable listener) {
+		if (mNativePtr != 0) {
+			nativeSetFirstFrameListener(mNativePtr, listener);
+		}
+	}
+
+	/**
+	 * Turn the native frame timeline (reception, boundary wait, capture-to-present and the other
+	 * per-frame timings in the processing stats) on or off. Off until asked for; the camera must
+	 * be open. The system property debug.consolation.frame_timeline (1 or 0) overrides it.
+	 */
+	public synchronized void setFrameTimelineEnabled(final boolean enabled) {
+		if (mNativePtr != 0) {
+			nativeSetFrameTimelineEnabled(mNativePtr, enabled);
 		}
 	}
 
@@ -1173,6 +1195,8 @@ public class UVCCamera {
     private static final native int nativeSetPreviewFrameCallback(final long mNativePtr, final IFrameCallback callback, final int pixelFormat);
     private static final native int nativeSetFrameCallback(final long mNativePtr, final IFrameCallback callback, final int pixelFormat);
 	private static final native long[] nativeGetAndResetProcessingStats(final long mNativePtr);
+	private static final native int nativeSetFirstFrameListener(final long mNativePtr, final Runnable listener);
+	private static final native int nativeSetFrameTimelineEnabled(final long mNativePtr, final boolean enabled);
 
 //**********************************************************************
     /**

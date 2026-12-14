@@ -317,6 +317,28 @@ int UVCCamera::setPreviewFrameCallback(JNIEnv *env, jobject frame_callback_obj, 
 	RETURN(result, int);
 }
 
+int UVCCamera::setFrameTimelineEnabled(bool enabled) {
+	ENTER();
+	int result = EXIT_FAILURE;
+	if (mDeviceHandle) {
+		uvc_set_frame_timeline_enabled(mDeviceHandle, enabled ? 1 : 0);
+		result = EXIT_SUCCESS;
+	}
+	RETURN(result, int);
+}
+
+int UVCCamera::setFirstFrameListener(JNIEnv *env, jobject listener_obj) {
+	ENTER();
+	int result = EXIT_FAILURE;
+	if (mPreview) {
+		mPreview->setFirstFrameListener(env, listener_obj);
+		result = EXIT_SUCCESS;
+	} else if (listener_obj) {
+		env->DeleteGlobalRef(listener_obj);
+	}
+	RETURN(result, int);
+}
+
 int UVCCamera::startPreview() {
 	ENTER();
 

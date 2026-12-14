@@ -171,6 +171,7 @@ static void _uvc_bulk_payload_data(uvc_stream_handle_t *strmh,
 
 	memcpy(strmh->outbuf + strmh->got_bytes, data, data_len);
 	strmh->got_bytes += data_len;
+	_uvc_note_frame_data(strmh);
 	/* The end of the payload does its own bookkeeping, end-of-image check
 	 * included; until then, let anyone decoding ahead see the new bytes. */
 	if (more_coming)
@@ -187,8 +188,19 @@ static void _uvc_bulk_payload_end(uvc_stream_handle_t *strmh) {
 	const uint8_t header_info = strmh->bulk_payload_bfh;
 
 	strmh->bulk_payload_open = 0;
-	if (strmh->bulk_payload_skip || !strmh->bulk_payload_has_data)
+	if (strmh->bulk_payload_skip)
 		return;
+
+	if (!strmh->bulk_payload_has_data) {
+		/* A header with nothing behind it.  Some devices end a frame this
+		 * way, the EOF bit arriving after the last image bytes: publish
+		 * now, as ISO does, rather than at the next frame's FID flip a
+		 * frame interval later.  (The trailer of an MJPEG frame held on
+		 * its EOI marker never gets here: the header took it.) */
+		if ((header_info & UVC_STREAM_EOF) && strmh->got_bytes)
+			_uvc_swap_buffers(strmh, "bulk-eof-empty");
+		return;
+	}
 
 	if (LIKELY(!strmh->bulk_payload_overflow)
 			&& _uvc_mjpeg_note_payload_append(strmh)) {
@@ -254,11 +266,27 @@ void _uvc_process_bulk_transfer(uvc_stream_handle_t *strmh, const uint8_t *buf,
  * Whatever it would have carried is lost.  If that was part of a payload,
  * the frame has a hole and the transfers that follow are the headerless
  * remainder of that payload: drop the frame and skip to the payload's end.
+ * That holds just the same when it was the payload's first transfer, the one
+ * with the header, as long as some of it arrived: a transfer that failed
+ * empty between payloads lost nothing.
  */
 void _uvc_bulk_transfer_failed(uvc_stream_handle_t *strmh,
 		const struct libusb_transfer *transfer) {
-	if (!transfer || transfer->num_iso_packets || !strmh->bulk_payload_open)
+	if (!transfer || transfer->num_iso_packets)
 		return;
+
+	if (!strmh->bulk_payload_open) {
+		if (transfer->actual_length <= 0
+				|| transfer->status == LIBUSB_TRANSFER_STALL)
+			return;
+		/* A payload began in this transfer and its header went with it. */
+		strmh->bulk_payload_open = 1;
+		strmh->bulk_payload_skip = 0;	/* set below, after the frame is marked */
+		strmh->bulk_payload_bfh = 0;
+		strmh->bulk_payload_has_data = 0;
+		strmh->bulk_payload_overflow = 0;
+		strmh->bulk_payload_bytes = 0;
+	}
 
 	if (!strmh->bulk_payload_skip && strmh->got_bytes)
 		strmh->bfh_err |= UVC_STREAM_ERR;
@@ -272,6 +300,12 @@ void _uvc_bulk_transfer_failed(uvc_stream_handle_t *strmh,
 	strmh->bulk_payload_skip = 1;
 	if (transfer->actual_length > 0)
 		strmh->bulk_payload_bytes += (size_t)transfer->actual_length;
+	/* Those bytes may have been the last of the payload.  It is over then,
+	 * and what follows starts with a header: left open, the next payload's
+	 * first transfer would be skipped as the tail of this one. */
+	if (strmh->bulk_max_payload
+			&& strmh->bulk_payload_bytes >= strmh->bulk_max_payload)
+		strmh->bulk_payload_open = 0;
 }
 
 /* Bounds for the bulk transfer buffer when the device leaves

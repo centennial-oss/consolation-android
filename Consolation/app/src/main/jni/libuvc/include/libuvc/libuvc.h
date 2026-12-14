@@ -493,6 +493,17 @@ typedef struct uvc_frame {
 	struct timeval capture_time;
 	/** CLOCK_MONOTONIC ns when libuvc completed assembly of this frame payload. */
 	uint64_t arrival_monotonic_ns;
+	/** Frame timeline, CLOCK_MONOTONIC ns, 0 when unknown: the completion
+	 * callback was entered for the transfer carrying the frame's first image
+	 * bytes, for the one carrying its last, and libuvc published the frame.
+	 * Unlike arrival_monotonic_ns these cover reception and the wait for a
+	 * frame boundary. */
+	uint64_t first_data_monotonic_ns;
+	uint64_t last_data_monotonic_ns;
+	uint64_t publish_monotonic_ns;
+	/** Longest time (ns) one of the frame's transfers waited between its
+	 * completion callback and being processed (ISO ordered drain). */
+	uint64_t transfer_wait_max_ns;
 	/** Handle on the device that produced the image.
 	 * @warning You must not call any uvc_* functions during a callback. */
 	uvc_device_handle_t *source;
@@ -511,6 +522,11 @@ typedef struct uvc_frame {
 	void *library_hardware_buffer;
 	/** @internal Hardware-buffer row stride in bytes when library_hardware_buffer is set. */
 	size_t library_hardware_buffer_stride;
+	/** @internal Identifies library_hardware_buffer for as long as it exists and
+	 * is never given to another buffer (pointers are); 0 without one.  The upper
+	 * 32 bits are the same for all buffers of one frame pool and differ between
+	 * pools, so something cached per buffer can be dropped when they change. */
+	uint64_t library_hardware_buffer_id;
 	/** @internal Planar YUV metadata for UVC_FRAME_FORMAT_MJPEG_YUV_PLANAR. */
 	int yuv_subsampling;
 	/** Sparse content hash taken when the frame was published/produced.
@@ -655,9 +671,16 @@ enum uvc_assembly_event_type {
  * data[0 .. bytes) is stable and may be read from any thread until the frame
  * of this generation is published or discarded; bytes past that are still
  * being written.  A reader that is still going when the generation changes
- * must discard what it produced: after a discard the same memory is reused
- * for the next frame.  A published frame carries the same number in
- * uvc_frame_t::assembly_generation, and its data pointer equals `data`.
+ * must discard what it produced.  A published frame carries the same number
+ * in uvc_frame_t::assembly_generation, and its data pointer equals `data`.
+ *
+ * The memory is reused for a later frame once this one is discarded, or
+ * published and let go of by its consumers.  A reader on another thread keeps
+ * it from being reused under it by bracketing its reads of a generation with
+ * uvc_assembly_retain() and uvc_assembly_release(), passing the `owner` and
+ * `slot` of a progress event.  While the reference is held the library writes
+ * nothing there but the rest of that same frame: after a discard it assembles
+ * elsewhere (or drops input while it has nowhere to).
  */
 typedef struct uvc_assembly_event {
 	enum uvc_assembly_event_type type;
@@ -667,9 +690,20 @@ typedef struct uvc_assembly_event {
 	/** The JPEG end-of-image marker has arrived: `bytes` is the whole image.
 	 * The frame is still not known to be valid until it is published. */
 	uint8_t complete;
+	/** UVC_ASSEMBLY_PROGRESS: where `data` lives, for uvc_assembly_retain(). */
+	void *owner;
+	uint32_t slot;
 } uvc_assembly_event_t;
 
 typedef void (uvc_assembly_callback_t)(const uvc_assembly_event_t *event, void *user_ptr);
+
+/** Take a reference on the memory of the frame of `generation`, from any
+ * thread.  Returns 1 if taken; 0 if that frame is no longer there (it was
+ * discarded, or its memory already reused), in which case nothing may be
+ * read.  Each 1 is paired with one uvc_assembly_release(), made before the
+ * stream is stopped. */
+int uvc_assembly_retain(void *owner, uint32_t slot, uint32_t generation);
+void uvc_assembly_release(void *owner, uint32_t slot);
 
 void uvc_set_usb_thread_callbacks(uvc_device_handle_t *devh,
 		uvc_publish_callback_t *publish_cb,
@@ -721,6 +755,12 @@ uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
 		uvc_frame_t **frame, int32_t timeout_us);
 uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh);
 void uvc_stream_close(uvc_stream_handle_t *strmh);
+/** Turn timestamping of transfers and frames (the frame timeline: the
+ * first_data/last_data/publish times of uvc_frame) on or off, for the running
+ * stream and for streams started later.  Off until asked for.  The system
+ * property debug.consolation.frame_timeline overrides it: 1 forces it on, 0
+ * off.  A frame partly received when it changes carries no times. */
+void uvc_set_frame_timeline_enabled(uvc_device_handle_t *devh, int enabled);
 uvc_error_t uvc_get_stream_runtime_diag(uvc_device_handle_t *devh,
 		uint32_t *frame_interval_100ns,
 		int *altsetting,
@@ -1034,6 +1074,9 @@ void uvc_frame_release(uvc_frame_t *frame);
  * a CPU pointer and updates frame->data. */
 uvc_error_t uvc_frame_hardware_buffer_unlock(uvc_frame_t *frame);
 uvc_error_t uvc_frame_hardware_buffer_lock(uvc_frame_t *frame);
+/** As uvc_frame_hardware_buffer_lock, waiting first on fence_fd (a sync fence
+ * for the GPU's reads of the buffer; -1 for none).  Takes the fd. */
+uvc_error_t uvc_frame_hardware_buffer_lock_after(uvc_frame_t *frame, int fence_fd);
 
 //**********************************************************************
 // added for diagnostic

@@ -47,6 +47,7 @@
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <android/hardware_buffer.h>
+#include <sys/system_properties.h>
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -85,7 +86,12 @@ static int _uvc_frame_pick_out_slot_locked(uvc_stream_handle_t *strmh, uint32_t 
 	start = (uint32_t)((strmh->out_slot + 1u) % LIBUVC_FRAME_POOL_SLOTS);
 	for (i = 0; i < LIBUVC_FRAME_POOL_SLOTS; i++) {
 		uint32_t slot = (start + i) % LIBUVC_FRAME_POOL_SLOTS;
-		if ((slot != strmh->hold_slot) && (strmh->frame_pool_refs[slot] == 0)) {
+		if ((slot != strmh->hold_slot) && (strmh->frame_pool_refs[slot] == 0)
+				/* handed to the GPU and not mapped back: nowhere to write */
+				&& (!strmh->frame_pool_hardware_buffers[slot]
+					|| strmh->frame_pool_hardware_buffer_locked[slot])) {
+			/* Every caller starts a new frame in it. */
+			strmh->frame_pool_asm_gen[slot] = 0;
 			*slot_out = slot;
 			return 1;
 		}
@@ -102,6 +108,54 @@ void _uvc_stream_try_acquire_outbuf(uvc_stream_handle_t *strmh) {
 		strmh->out_slot = (uint8_t)slot;
 		strmh->outbuf = strmh->frame_pool[strmh->out_slot];
 	}
+	pthread_mutex_unlock(&strmh->cb_mutex);
+}
+
+void _uvc_stream_slot_generation(uvc_stream_handle_t *strmh, uint32_t slot,
+		uint32_t generation) {
+	uint32_t next;
+
+	if (!strmh || !_uvc_frame_slot_valid(slot))
+		return;
+	pthread_mutex_lock(&strmh->cb_mutex);
+	strmh->frame_pool_asm_gen[slot] = generation;
+	if (!generation && strmh->outbuf && strmh->out_slot == slot
+			&& strmh->frame_pool_refs[slot]) {
+		/* The frame being assembled here is dropped, but a reader is still
+		 * on its bytes: the next one goes to another slot, or nowhere until
+		 * one is free (see _uvc_stream_try_acquire_outbuf). */
+		if (_uvc_frame_pick_out_slot_locked(strmh, &next)) {
+			strmh->out_slot = (uint8_t)next;
+			strmh->outbuf = strmh->frame_pool[strmh->out_slot];
+		} else {
+			strmh->outbuf = NULL;
+		}
+	}
+	pthread_mutex_unlock(&strmh->cb_mutex);
+}
+
+int uvc_assembly_retain(void *owner, uint32_t slot, uint32_t generation) {
+	uvc_stream_handle_t *strmh = (uvc_stream_handle_t *)owner;
+	int taken = 0;
+
+	if (!strmh || !generation || !_uvc_frame_slot_valid(slot))
+		return 0;
+	pthread_mutex_lock(&strmh->cb_mutex);
+	if (strmh->frame_pool_asm_gen[slot] == generation) {
+		_uvc_frame_retain_locked(strmh, slot);
+		taken = 1;
+	}
+	pthread_mutex_unlock(&strmh->cb_mutex);
+	return taken;
+}
+
+void uvc_assembly_release(void *owner, uint32_t slot) {
+	uvc_stream_handle_t *strmh = (uvc_stream_handle_t *)owner;
+
+	if (!strmh || !_uvc_frame_slot_valid(slot))
+		return;
+	pthread_mutex_lock(&strmh->cb_mutex);
+	_uvc_frame_release_locked(strmh, slot);
 	pthread_mutex_unlock(&strmh->cb_mutex);
 }
 
@@ -126,72 +180,112 @@ void uvc_frame_release(uvc_frame_t *frame) {
 	pthread_mutex_unlock(&strmh->cb_mutex);
 }
 
+/*
+ * Handing a pool buffer to the GPU and taking it back.
+ *
+ * AHardwareBuffer_unlock and AHardwareBuffer_lock can take a while (the lock
+ * waits for the GPU to finish with the buffer), and cb_mutex is what the USB
+ * thread publishes frames under: neither call is made with it held.  The
+ * mutex only guards the slot's "mapped" flag and the pointers into it.
+ *
+ * That is safe because the caller holds the frame, so its slot is retained
+ * and nothing is assembled into it meanwhile; and a slot that is not mapped
+ * is never picked for assembly (_uvc_frame_pick_out_slot_locked).  One
+ * thread at a time may do this for a given frame.
+ */
 uvc_error_t uvc_frame_hardware_buffer_unlock(uvc_frame_t *frame) {
 #if defined(__ANDROID__) && LIBUVC_USE_AHARDWAREBUFFER_FRAME_POOL
 	uvc_stream_handle_t *strmh;
+	AHardwareBuffer *buffer;
+	int was_locked;
 	if (!frame || !frame->library_hardware_buffer)
 		return UVC_SUCCESS;
 	if (!frame->library_frame_owner || !_uvc_frame_slot_valid(frame->library_frame_slot))
 		return UVC_ERROR_INVALID_PARAM;
 	strmh = (uvc_stream_handle_t *)frame->library_frame_owner;
+	buffer = (AHardwareBuffer *)frame->library_hardware_buffer;
 	pthread_mutex_lock(&strmh->cb_mutex);
-	if (strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot]) {
-		if (AHardwareBuffer_unlock(
-				(AHardwareBuffer *)frame->library_hardware_buffer, NULL) != 0) {
-			pthread_mutex_unlock(&strmh->cb_mutex);
-			return UVC_ERROR_IO;
-		}
-		strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 0;
+	was_locked = strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot];
+	strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 0;
+	pthread_mutex_unlock(&strmh->cb_mutex);
+	if (was_locked && AHardwareBuffer_unlock(buffer, NULL) != 0) {
+		/* Still mapped, then. */
+		pthread_mutex_lock(&strmh->cb_mutex);
+		strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 1;
+		pthread_mutex_unlock(&strmh->cb_mutex);
+		return UVC_ERROR_IO;
 	}
+	return UVC_SUCCESS;
+#else
+	(void)frame;
+	return UVC_SUCCESS;
+#endif
+}
+
+uvc_error_t uvc_frame_hardware_buffer_lock_after(uvc_frame_t *frame, int fence_fd) {
+#if defined(__ANDROID__) && LIBUVC_USE_AHARDWAREBUFFER_FRAME_POOL
+	uvc_stream_handle_t *strmh;
+	AHardwareBuffer *buffer;
+	void *mapped = NULL;
+	int locked;
+	if (!frame || !frame->library_hardware_buffer) {
+		if (fence_fd >= 0)
+			close(fence_fd);
+		return UVC_SUCCESS;
+	}
+	if (!frame->library_frame_owner || !_uvc_frame_slot_valid(frame->library_frame_slot)) {
+		if (fence_fd >= 0)
+			close(fence_fd);
+		return UVC_ERROR_INVALID_PARAM;
+	}
+	strmh = (uvc_stream_handle_t *)frame->library_frame_owner;
+	buffer = (AHardwareBuffer *)frame->library_hardware_buffer;
+	pthread_mutex_lock(&strmh->cb_mutex);
+	locked = strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot];
+	pthread_mutex_unlock(&strmh->cb_mutex);
+	if (locked) {
+		if (fence_fd >= 0)
+			close(fence_fd);
+		return UVC_SUCCESS;
+	}
+	/* A successful lock consumes the fence. */
+	if (AHardwareBuffer_lock(buffer,
+			AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
+				| AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+			fence_fd, NULL, &mapped) != 0 || !mapped) {
+		if (fence_fd >= 0)
+			close(fence_fd);
+		return UVC_ERROR_IO;
+	}
+	pthread_mutex_lock(&strmh->cb_mutex);
+	strmh->frame_pool[frame->library_frame_slot] = (uint8_t *)mapped;
+	if (strmh->hold_slot == frame->library_frame_slot)
+		strmh->holdbuf = (uint8_t *)mapped;
+	if (strmh->out_slot == frame->library_frame_slot && strmh->outbuf)
+		strmh->outbuf = (uint8_t *)mapped;
+	frame->data = mapped;
+	strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 1;
 	pthread_mutex_unlock(&strmh->cb_mutex);
 	return UVC_SUCCESS;
 #else
 	(void)frame;
+	if (fence_fd >= 0)
+		close(fence_fd);
 	return UVC_SUCCESS;
 #endif
 }
 
 uvc_error_t uvc_frame_hardware_buffer_lock(uvc_frame_t *frame) {
-#if defined(__ANDROID__) && LIBUVC_USE_AHARDWAREBUFFER_FRAME_POOL
-	uvc_stream_handle_t *strmh;
-	void *mapped = NULL;
-	if (!frame || !frame->library_hardware_buffer)
-		return UVC_SUCCESS;
-	if (!frame->library_frame_owner || !_uvc_frame_slot_valid(frame->library_frame_slot))
-		return UVC_ERROR_INVALID_PARAM;
-	strmh = (uvc_stream_handle_t *)frame->library_frame_owner;
-	pthread_mutex_lock(&strmh->cb_mutex);
-	if (!strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot]) {
-		if (AHardwareBuffer_lock(
-				(AHardwareBuffer *)frame->library_hardware_buffer,
-				AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN
-					| AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-				-1, NULL, &mapped) != 0 || !mapped) {
-			pthread_mutex_unlock(&strmh->cb_mutex);
-			return UVC_ERROR_IO;
-		}
-		strmh->frame_pool[frame->library_frame_slot] = (uint8_t *)mapped;
-		if (strmh->hold_slot == frame->library_frame_slot)
-			strmh->holdbuf = (uint8_t *)mapped;
-		if (strmh->out_slot == frame->library_frame_slot)
-			strmh->outbuf = (uint8_t *)mapped;
-		frame->data = mapped;
-		strmh->frame_pool_hardware_buffer_locked[frame->library_frame_slot] = 1;
-	}
-	pthread_mutex_unlock(&strmh->cb_mutex);
-	return UVC_SUCCESS;
-#else
-	(void)frame;
-	return UVC_SUCCESS;
-#endif
+	return uvc_frame_hardware_buffer_lock_after(frame, -1);
 }
 
 static void _uvc_discard_assembled_frame(uvc_stream_handle_t *strmh, const char *reason) {
 	if (strmh->frame_format == UVC_FRAME_FORMAT_MJPEG)
 		_uvc_diag_mjpeg_drop(strmh, reason);
-	_uvc_asm_discard(strmh);
+	_uvc_asm_discard(strmh, strmh->out_slot);
 	strmh->got_bytes = 0;
 	strmh->frame_start_monotonic_ns = 0;
+	strmh->frame_untimed = 0;
 	strmh->frame_complete_monotonic_ns = 0;
 	strmh->last_scr = 0;
 	strmh->pts = 0;
@@ -764,6 +858,16 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason) {
 		 * EOI append time when available instead of the later publish time. */
 		strmh->hold_start_monotonic_ns = strmh->frame_complete_monotonic_ns
 			? strmh->frame_complete_monotonic_ns : uvc_diag_now_ns();
+		if (strmh->frame_start_monotonic_ns && !strmh->frame_untimed) {
+			strmh->hold_first_data_monotonic_ns = strmh->frame_start_monotonic_ns;
+			strmh->hold_last_data_monotonic_ns = strmh->frame_last_data_monotonic_ns;
+			strmh->hold_publish_monotonic_ns = uvc_diag_now_ns();
+		} else {
+			strmh->hold_first_data_monotonic_ns = 0;
+			strmh->hold_last_data_monotonic_ns = 0;
+			strmh->hold_publish_monotonic_ns = 0;
+		}
+		strmh->hold_xfer_wait_max_ns = strmh->frame_xfer_wait_max_ns;
 		strmh->hold_slot = strmh->out_slot;
 		strmh->holdbuf = strmh->frame_pool[strmh->hold_slot];
 		/* Publish-time fingerprint; consumers compare before reading. */
@@ -808,7 +912,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason) {
 		/* A frame carrying the error bit is "published" only to be skipped by
 		 * its consumers: for anyone decoding ahead that is a discard. */
 		if (strmh->hold_bfh_err)
-			_uvc_asm_discard(strmh);
+			_uvc_asm_discard(strmh, strmh->hold_slot);
 		strmh->asm_open = 0;
 	}
 
@@ -818,6 +922,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason) {
 		strmh->publish_frame.library_frame_owner = NULL;
 		strmh->publish_frame.library_hardware_buffer = NULL;
 		strmh->publish_frame.library_hardware_buffer_stride = 0;
+		strmh->publish_frame.library_hardware_buffer_id = 0;
 		if (!taken) {
 			pthread_mutex_lock(&strmh->cb_mutex);
 			strmh->consumed_valid = 0;
@@ -834,6 +939,7 @@ void _uvc_swap_buffers(uvc_stream_handle_t *strmh, const char *reason) {
 	strmh->seq++;
 	strmh->got_bytes = 0;
 	strmh->frame_start_monotonic_ns = 0;
+	strmh->frame_untimed = 0;
 	strmh->frame_complete_monotonic_ns = 0;
 	strmh->last_scr = 0;
 	strmh->pts = 0;
@@ -958,7 +1064,41 @@ static void _uvc_discard_iso_transfer_gap(uvc_stream_handle_t *strmh,
 	_uvc_discard_assembled_frame(strmh, reason);
 }
 
-static void _uvc_drain_ordered_iso_transfers(uvc_stream_handle_t *strmh) {
+/** @internal
+ * @brief Whether to timestamp transfers and frames (the frame timeline).
+ *
+ * As the application asked (uvc_set_frame_timeline_enabled), unless forced:
+ *   adb shell setprop debug.consolation.frame_timeline 1    on regardless
+ *   adb shell setprop debug.consolation.frame_timeline 0    off regardless
+ * The first to measure without whatever makes the application ask for it,
+ * the second to measure what the timestamps themselves cost.  Read when a
+ * stream starts and whenever the application asks.
+ */
+static uint8_t _uvc_timeline_enabled(const uvc_device_handle_t *devh) {
+#ifdef __ANDROID__
+	char value[PROP_VALUE_MAX] = {0};
+
+	if (__system_property_get("debug.consolation.frame_timeline", value) > 0
+			&& value[0])
+		return value[0] != '0';
+#endif
+	return devh && devh->frame_timeline_requested;
+}
+
+void uvc_set_frame_timeline_enabled(uvc_device_handle_t *devh, int enabled) {
+	uvc_stream_handle_t *strmh;
+
+	if (UNLIKELY(!devh))
+		return;
+	devh->frame_timeline_requested = enabled ? 1 : 0;
+	/* Read by the USB thread once per transfer: a plain byte will do. */
+	strmh = devh->streams;
+	if (strmh)
+		strmh->timeline_enabled = _uvc_timeline_enabled(devh);
+}
+
+static void _uvc_drain_ordered_iso_transfers(uvc_stream_handle_t *strmh,
+		uint64_t now_ns) {
 	uint32_t guard = 0;
 
 	while (strmh->num_transfer_bufs && guard++ < strmh->num_transfer_bufs) {
@@ -990,6 +1130,10 @@ static void _uvc_drain_ordered_iso_transfers(uvc_stream_handle_t *strmh) {
 		if (pending == UVC_ISO_PENDING_COMPLETE) {
 			_uvc_diag_first_xfer_completed(strmh, ready);
 			_uvc_stream_try_acquire_outbuf(strmh);
+			strmh->xfer_monotonic_ns =
+				strmh->iso_transfer_done_monotonic_ns[transfer_id];
+			strmh->xfer_wait_ns = now_ns > strmh->xfer_monotonic_ns
+				? now_ns - strmh->xfer_monotonic_ns : 0;
 			_uvc_process_payload_iso(strmh, ready);
 		} else {
 			_uvc_discard_iso_transfer_gap(strmh, ready,
@@ -1007,7 +1151,7 @@ static void _uvc_drain_ordered_iso_transfers(uvc_stream_handle_t *strmh) {
 }
 
 static void _uvc_queue_ordered_iso_transfer(uvc_stream_handle_t *strmh,
-		struct libusb_transfer *transfer, uint8_t pending) {
+		struct libusb_transfer *transfer, uint8_t pending, uint64_t now_ns) {
 	int transfer_id = _uvc_find_transfer_id(strmh, transfer);
 
 	if (UNLIKELY(transfer_id < 0)) {
@@ -1016,7 +1160,8 @@ static void _uvc_queue_ordered_iso_transfer(uvc_stream_handle_t *strmh,
 	}
 
 	strmh->iso_transfer_pending[transfer_id] = pending;
-	_uvc_drain_ordered_iso_transfers(strmh);
+	strmh->iso_transfer_done_monotonic_ns[transfer_id] = now_ns;
+	_uvc_drain_ordered_iso_transfers(strmh, now_ns);
 }
 
 void _uvc_free_transfer(uvc_stream_handle_t *strmh, int transfer_id) {
@@ -1034,6 +1179,9 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 
 	int resubmit = 1;
 	int keep_transfer = 0;
+	/* Taken before anything else so that time spent in here, or waiting for
+	 * an earlier ISO transfer, counts against the frame and not for it. */
+	const uint64_t now_ns = strmh->timeline_enabled ? uvc_diag_now_ns() : 0;
 
 #ifndef NDEBUG
 	static int cnt = 0;
@@ -1044,9 +1192,11 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 	case LIBUSB_TRANSFER_COMPLETED:
 		if (transfer->num_iso_packets) {
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_COMPLETE);
+				UVC_ISO_PENDING_COMPLETE, now_ns);
 			return;
 		}
+		strmh->xfer_monotonic_ns = now_ns;
+		strmh->xfer_wait_ns = 0;
 		_uvc_diag_first_xfer_completed(strmh, transfer);
 		_uvc_stream_try_acquire_outbuf(strmh);
 		/* Bulk mode: a payload is one transfer or a run of them. */
@@ -1061,7 +1211,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		if (transfer->num_iso_packets) {
 			strmh->running = 0;
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_STOP);
+				UVC_ISO_PENDING_STOP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-no-device");
@@ -1071,7 +1221,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 	case LIBUSB_TRANSFER_ERROR:
 		if (transfer->num_iso_packets) {
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_STOP);
+				UVC_ISO_PENDING_STOP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-transfer-error");
@@ -1086,7 +1236,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		if (transfer->num_iso_packets) {
 			_uvc_diag_first_xfer_issue(strmh, transfer);
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_GAP);
+				UVC_ISO_PENDING_GAP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-transfer-timeout");
@@ -1098,7 +1248,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		if (transfer->num_iso_packets) {
 			_uvc_diag_first_xfer_issue(strmh, transfer);
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_STOP);
+				UVC_ISO_PENDING_STOP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-transfer-stall");
@@ -1112,7 +1262,7 @@ void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		if (transfer->num_iso_packets) {
 			_uvc_diag_first_xfer_issue(strmh, transfer);
 			_uvc_queue_ordered_iso_transfer(strmh, transfer,
-				UVC_ISO_PENDING_GAP);
+				UVC_ISO_PENDING_GAP, now_ns);
 			return;
 		}
 		_uvc_discard_iso_transfer_gap(strmh, transfer, "iso-transfer-overflow");
@@ -1476,6 +1626,9 @@ uvc_error_t uvc_stream_open_ctrl(uvc_device_handle_t *devh,
 			: UVC_FRAME_FORMAT_UNKNOWN;
 		const int gpu_sampleable = pool_format != UVC_FRAME_FORMAT_MJPEG
 			&& pool_format != UVC_FRAME_FORMAT_H264;
+		static uint32_t pool_generations;
+		strmh->frame_pool_generation =
+			__atomic_add_fetch(&pool_generations, 1, __ATOMIC_RELAXED);
 		for (i = 0; i < LIBUVC_FRAME_POOL_SLOTS; i++) {
 			if (UNLIKELY(!_uvc_allocate_frame_pool_slot(strmh, i, stream_buf_size,
 					gpu_sampleable))) {
@@ -1485,6 +1638,7 @@ uvc_error_t uvc_stream_open_ctrl(uvc_device_handle_t *devh,
 			if (strmh->frame_pool_hardware_buffers[i])
 				ahb_slots++;
 			strmh->frame_pool_refs[i] = 0;
+			strmh->frame_pool_asm_gen[i] = 0;
 		}
 		LOGI("startup-diag:libuvc frame_pool backing=%s slots=%u/%u bytes=%zu",
 			ahb_slots == LIBUVC_FRAME_POOL_SLOTS ? "ahardwarebuffer"
@@ -1577,6 +1731,10 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
 	strmh->device_gone = 0;
 	strmh->cb_thread_started = 0;
 	strmh->seq = 0;
+	strmh->timeline_enabled = _uvc_timeline_enabled(strmh->devh);
+	strmh->frame_untimed = 0;
+	strmh->xfer_monotonic_ns = 0;
+	strmh->xfer_wait_ns = 0;
 	strmh->fid = 0;
 	strmh->pts = 0;
 	strmh->last_scr = 0;
@@ -1788,6 +1946,7 @@ static void *_uvc_user_caller(void *arg) {
 			strmh->frame.library_frame_owner = NULL;
 			strmh->frame.library_hardware_buffer = NULL;
 			strmh->frame.library_hardware_buffer_stride = 0;
+			strmh->frame.library_hardware_buffer_id = 0;
 		}
 	}
 
@@ -1857,11 +2016,18 @@ static void _uvc_populate_frame_into(uvc_stream_handle_t *strmh, uvc_frame_t *fr
 		strmh->frame_pool_hardware_buffers[strmh->hold_slot];
 	frame->library_hardware_buffer_stride =
 		strmh->frame_pool_hardware_buffer_strides[strmh->hold_slot];
+	frame->library_hardware_buffer_id = frame->library_hardware_buffer
+		? ((uint64_t)strmh->frame_pool_generation << 32) | (strmh->hold_slot + 1u)
+		: 0;
 	_uvc_frame_retain_locked(strmh, strmh->hold_slot);
 	frame->sequence = strmh->hold_seq;
 	frame->capture_time.tv_sec = 0;
 	frame->capture_time.tv_usec = 0;
 	frame->arrival_monotonic_ns = strmh->hold_start_monotonic_ns;
+	frame->first_data_monotonic_ns = strmh->hold_first_data_monotonic_ns;
+	frame->last_data_monotonic_ns = strmh->hold_last_data_monotonic_ns;
+	frame->publish_monotonic_ns = strmh->hold_publish_monotonic_ns;
+	frame->transfer_wait_max_ns = strmh->hold_xfer_wait_max_ns;
 	frame->integrity_sample_hash = strmh->hold_sample_hash;
 	frame->assembly_generation = strmh->hold_asm_gen;
 	frame->iso_trace_count = strmh->hold_iso_trace_count;
@@ -1901,6 +2067,7 @@ uvc_error_t uvc_stream_get_frame(uvc_stream_handle_t *strmh,
 			strmh->frame.library_frame_owner = NULL;
 			strmh->frame.library_hardware_buffer = NULL;
 			strmh->frame.library_hardware_buffer_stride = 0;
+			strmh->frame.library_hardware_buffer_id = 0;
 		}
 		if (strmh->last_polled_seq < strmh->hold_seq) {
 			_uvc_populate_frame(strmh);
@@ -2100,6 +2267,7 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
 		for (i = 0; i < LIBUVC_FRAME_POOL_SLOTS; i++) {
 			_uvc_release_frame_pool_slot(strmh, i);
 			strmh->frame_pool_refs[i] = 0;
+			strmh->frame_pool_asm_gen[i] = 0;
 		}
 		strmh->outbuf = NULL;
 		strmh->holdbuf = NULL;

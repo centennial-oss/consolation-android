@@ -344,6 +344,22 @@ struct uvc_stream_handle {
   uint32_t pts, hold_pts;
   uint32_t last_scr, hold_last_scr;
   uint64_t frame_start_monotonic_ns, frame_complete_monotonic_ns, hold_start_monotonic_ns;
+  /* Frame timeline (CLOCK_MONOTONIC ns; all 0 when timeline_enabled is
+   * not set).  xfer_monotonic_ns is when the completion callback was entered
+   * for the transfer being processed, which for ISO can be well before its
+   * turn in the ordered drain: xfer_wait_ns is that gap.
+   * frame_start/frame_last_data are the earliest and latest completion among
+   * the transfers that carried the frame's image bytes, frame_xfer_wait_max_ns
+   * the longest gap among them.  The hold_ copies belong to the published
+   * frame. */
+  uint8_t timeline_enabled;
+  /* Part of the frame under assembly arrived while the timeline was off. */
+  uint8_t frame_untimed;
+  uint64_t xfer_monotonic_ns, xfer_wait_ns;
+  uint64_t frame_last_data_monotonic_ns, frame_xfer_wait_max_ns;
+  uint64_t hold_first_data_monotonic_ns, hold_last_data_monotonic_ns, hold_publish_monotonic_ns;
+  uint64_t hold_xfer_wait_max_ns;
+  uint64_t iso_transfer_done_monotonic_ns[LIBUVC_MAX_TRANSFER_BUFS];
   uint32_t hold_sample_hash;
   uint16_t iso_trace_len[UVC_ISO_TRACE_MAX], hold_iso_trace_len[UVC_ISO_TRACE_MAX];
   uint8_t iso_trace_flags[UVC_ISO_TRACE_MAX], hold_iso_trace_flags[UVC_ISO_TRACE_MAX];
@@ -393,9 +409,13 @@ struct uvc_stream_handle {
   uint8_t *outbuf, *holdbuf;
   uint8_t *frame_pool[LIBUVC_FRAME_POOL_SLOTS];
   void *frame_pool_hardware_buffers[LIBUVC_FRAME_POOL_SLOTS];
+  /* Distinguishes this pool's buffers from those of every other pool. */
+  uint32_t frame_pool_generation;
   size_t frame_pool_hardware_buffer_strides[LIBUVC_FRAME_POOL_SLOTS];
   uint8_t frame_pool_hardware_buffer_locked[LIBUVC_FRAME_POOL_SLOTS];
   uint32_t frame_pool_refs[LIBUVC_FRAME_POOL_SLOTS];
+  /* Assembly generation whose bytes each slot holds, 0 = none (cb_mutex). */
+  uint32_t frame_pool_asm_gen[LIBUVC_FRAME_POOL_SLOTS];
   uint8_t out_slot, hold_slot;
   pthread_mutex_t cb_mutex;
   pthread_cond_t cb_cond;
@@ -466,6 +486,8 @@ struct uvc_stream_handle {
  */
 struct uvc_device_handle {
   struct uvc_device *dev;
+  /** What uvc_set_frame_timeline_enabled() last asked for; streams start with it. */
+  uint8_t frame_timeline_requested;
   struct uvc_device_handle *prev, *next;
   /** Underlying USB device handle */
   libusb_device_handle *usb_devh;

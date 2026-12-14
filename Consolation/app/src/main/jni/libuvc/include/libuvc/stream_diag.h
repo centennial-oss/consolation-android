@@ -25,6 +25,31 @@
 #endif
 
 uint64_t uvc_diag_now_ns(void);
+
+/** Image bytes from the transfer in hand were added to the frame under assembly. */
+static inline void _uvc_note_frame_data(uvc_stream_handle_t *strmh) {
+	const uint64_t at = strmh->xfer_monotonic_ns;
+
+	if (!at) {
+		strmh->frame_untimed = 1;
+		return;
+	}
+	if (strmh->frame_untimed)
+		return;
+	/* Transfers are processed in bus order but can complete out of it. */
+	if (!strmh->frame_start_monotonic_ns) {
+		strmh->frame_start_monotonic_ns = at;
+		strmh->frame_last_data_monotonic_ns = at;
+		strmh->frame_xfer_wait_max_ns = strmh->xfer_wait_ns;
+		return;
+	}
+	if (at < strmh->frame_start_monotonic_ns)
+		strmh->frame_start_monotonic_ns = at;
+	if (at > strmh->frame_last_data_monotonic_ns)
+		strmh->frame_last_data_monotonic_ns = at;
+	if (strmh->xfer_wait_ns > strmh->frame_xfer_wait_max_ns)
+		strmh->frame_xfer_wait_max_ns = strmh->xfer_wait_ns;
+}
 void _uvc_xfer_diag_arm(uvc_stream_handle_t *strmh);
 void _uvc_diag_first_xfer_completed(uvc_stream_handle_t *strmh,
 		struct libusb_transfer *xfer);

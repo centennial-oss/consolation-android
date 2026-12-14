@@ -277,6 +277,7 @@ class MainActivity : ComponentActivity() {
 
         deviceRepository = UsbCaptureDeviceRepository(this)
         previewBackend = UsbVideoPreviewBackendFactory.create(this, deviceRepository)
+        syncFrameTimelineWithStats()
         previewBackend.setCaptureAudioFailureListener {
             showCaptureAudioFailureDialog()
         }
@@ -1102,10 +1103,19 @@ class MainActivity : ComponentActivity() {
             "CbSkp:${stats.nativePreCbSkip}",
             "SDrop:${stats.nativeStreamDrop}",
             "Cnv:${format0(stats.nativePreviewConvAvgMs)}",
+            "Bnd:${stats.nativeBoundaryWait?.let { format0(it.avgMs) } ?: "-"}",
+            "Cap:${stats.nativeCaptureToPresent?.let { format0(it.avgMs) } ?: "-"}",
             "Cad:${format1(intervalMs)}",
             usbLabel,
             "${payload}",
         )).joinToString(" | ")
+    }
+
+    /** avg/p50/p95/p99/max in ms, then the number of frames measured; "-" when there were none. */
+    private fun formatTimingStats(timing: org.centennialoss.consolation.core.telemetry.TimingStats?): String {
+        if (timing == null) return "-"
+        return listOf(timing.avgMs, timing.p50Ms, timing.p95Ms, timing.p99Ms, timing.maxMs)
+            .joinToString("/") { format1(it) } + "@${timing.count}"
     }
 
     private fun buildTelemetryLogText(stats: org.centennialoss.consolation.core.telemetry.TelemetrySnapshot): String {
@@ -1130,6 +1140,11 @@ class MainActivity : ComponentActivity() {
             "CvMs:${format1(stats.nativePreviewConvAvgMs)}",
             "E2EMs:${format1(stats.nativeEndToEndLatencyAvgMs)}",
             "E2EMx:${format1(stats.nativeEndToEndMaxMs)}",
+            "Rx:${formatTimingStats(stats.nativeReception)}",
+            "Bnd:${formatTimingStats(stats.nativeBoundaryWait)}",
+            "XfW:${formatTimingStats(stats.nativeTransferWait)}",
+            "Cap:${formatTimingStats(stats.nativeCaptureToPresent)}",
+            "Swp:${formatTimingStats(stats.nativePresentCall)}",
             "Pay:${payload}",
         ).joinToString(" | ")
     }
@@ -1609,6 +1624,11 @@ class MainActivity : ComponentActivity() {
     private fun showBlockingErrorDialog(message: String) {
         if (isFinishing || isDestroyed) return
         blockingErrorMessage = message
+    }
+
+    /** The native per-frame timings are measured exactly while the stats are set to show. */
+    private fun syncFrameTimelineWithStats() {
+        previewBackend.setFrameTimelineEnabled(statsPosition != StatsPosition.OFF)
     }
 
     private fun loadSettingsFromPrefs() {
@@ -2474,6 +2494,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     statsPosition = StatsPosition.OFF
                     isStatsVisible = false
+                    syncFrameTimelineWithStats()
                     updateStatsOverlay(previewBackend.getTelemetry())
                     persistSettings()
                 }
@@ -2484,6 +2505,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     statsPosition = StatsPosition.BOTTOM_LEFT
                     isStatsVisible = true
+                    syncFrameTimelineWithStats()
                     updateStatsOverlay(previewBackend.getTelemetry())
                     persistSettings()
                 }
@@ -2494,6 +2516,7 @@ class MainActivity : ComponentActivity() {
                 ) {
                     statsPosition = StatsPosition.BOTTOM_RIGHT
                     isStatsVisible = true
+                    syncFrameTimelineWithStats()
                     updateStatsOverlay(previewBackend.getTelemetry())
                     persistSettings()
                 }

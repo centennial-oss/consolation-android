@@ -365,7 +365,7 @@ class UsbCaptureAudioLoop(
                     // delay of the whole queue; flush it so audio snaps back to live.
                     var dropped = 0
                     while (true) {
-                        val stale = queue.pollNow() ?: break
+                        val stale = queue.dropOldest() ?: break
                         recyclePcmBuffer(pcmBufferPool, stale)
                         dropped++
                     }
@@ -405,6 +405,9 @@ class UsbCaptureAudioLoop(
             // window. Above zero for a whole window means this thread never once had to wait:
             // that many chunks are a standing delay, not jitter absorption.
             var minBacklog = Int.MAX_VALUE
+            // The capture side also discards queued audio (a full-queue flush, a starved buffer
+            // pool). Whatever was measured before that says nothing about what is queued now.
+            var backlogWindowDrops = queue.producerDrops
             var backlogWindowStartMs = SystemClock.elapsedRealtime()
             var lastStatsMs = backlogWindowStartMs
             while (true) {
@@ -442,14 +445,19 @@ class UsbCaptureAudioLoop(
                     if (minBacklog in 1 until Int.MAX_VALUE) {
                         var dropped = 0
                         while (dropped < minBacklog) {
-                            val stale = queue.pollNow() ?: break
+                            // Refused once capture has discarded anything this window: the
+                            // chunks queued now may be fresh ones, not the standing backlog.
+                            val stale = queue.pollUnlessProducerDropped(backlogWindowDrops) ?: break
                             recyclePcmBuffer(pcmBufferPool, stale)
                             dropped++
                         }
-                        trimmedChunks += dropped
-                        Log.v(logTag, "Standing audio backlog; trimmed $dropped chunks to maintain sync.")
+                        if (dropped > 0) {
+                            trimmedChunks += dropped
+                            Log.v(logTag, "Standing audio backlog; trimmed $dropped chunks to maintain sync.")
+                        }
                     }
                     minBacklog = Int.MAX_VALUE
+                    backlogWindowDrops = queue.producerDrops
                     backlogWindowStartMs = nowMs
                 }
                 if (nowMs - lastStatsMs >= STATS_LOG_INTERVAL_MS) {
@@ -523,7 +531,9 @@ class UsbCaptureAudioLoop(
         private var windowStartMs = SystemClock.elapsedRealtime()
         private var lastTroubleMs = windowStartMs
         private var lastShrinkMs = 0L
-        private var hasShrunk = false
+        private var hasShrunk = false // a shrink has not yet been judged a failure or a success
+        private var shrunkToFrames = 0
+        private var failedShrinkFrames = 0 // size a shrink has failed at once already
 
         fun onChunkWritten(nowMs: Long) {
             val underruns = track.underrunCount
@@ -552,9 +562,19 @@ class UsbCaptureAudioLoop(
             if (needsMore && tunedFrames < maxFrames) {
                 val before = tunedFrames
                 apply((tunedFrames + stepFrames).coerceAtMost(maxFrames))
-                if (hasShrunk && nowMs - lastShrinkMs < SHRINK_PROBATION_MS) {
-                    // Shrinking just proved too small; stop retrying below this size.
-                    floorFrames = tunedFrames
+                if (hasShrunk) {
+                    hasShrunk = false
+                    if (nowMs - lastShrinkMs >= SHRINK_PROBATION_MS) {
+                        if (failedShrinkFrames == shrunkToFrames) failedShrinkFrames = 0
+                    } else if (failedShrinkFrames == shrunkToFrames) {
+                        // Shrinking to that size proved too small twice; stop retrying it.
+                        floorFrames = tunedFrames
+                        failedShrinkFrames = 0
+                    } else {
+                        // Once can be a stall that had nothing to do with the size (a source
+                        // signal change, a busy system): let it be tried one more time.
+                        failedShrinkFrames = shrunkToFrames
+                    }
                 }
                 Log.i(
                     logTag,
@@ -563,10 +583,17 @@ class UsbCaptureAudioLoop(
                 )
             } else if (tunedFrames > floorFrames && nowMs - lastTroubleMs >= SHRINK_AFTER_CLEAN_MS) {
                 val before = tunedFrames
+                // The previous shrink, if still unjudged, held for a whole clean stretch.
+                if (hasShrunk && failedShrinkFrames == shrunkToFrames) failedShrinkFrames = 0
                 apply((tunedFrames - stepFrames).coerceAtLeast(floorFrames))
-                hasShrunk = true
-                lastShrinkMs = nowMs
-                lastTroubleMs = nowMs
+                // The track may refuse or clamp the request. Only a size that really went
+                // down is on trial; an underrun after a refused one says nothing about it.
+                hasShrunk = tunedFrames < before
+                if (hasShrunk) {
+                    shrunkToFrames = tunedFrames
+                    lastShrinkMs = nowMs
+                }
+                lastTroubleMs = nowMs // either way, wait a full clean stretch before retrying
                 Log.i(
                     logTag,
                     "usb_cap_audio_latency playback stable; track buffer $before -> " +
@@ -586,7 +613,7 @@ class UsbCaptureAudioLoop(
         pcmBufferPool: ArrayBlockingQueue<PcmChunk>,
     ): PcmChunk? =
         pcmBufferPool.poll()
-            ?: queue.pollNow()?.also {
+            ?: queue.dropOldest()?.also {
                 Log.v(logTag, "Audio buffer pool empty; dropped oldest queued chunk to reuse buffer.")
             }
             ?: run {
@@ -619,17 +646,35 @@ class UsbCaptureAudioLoop(
         val size: Int
             get() = synchronized(lock) { chunks.size }
 
+        // Chunks the producer took back out instead of leaving them for the consumer.
+        private var producerDropCount = 0
+
+        val producerDrops: Int
+            get() = synchronized(lock) { producerDropCount }
+
         fun offerDroppingOldest(chunk: PcmChunk): PcmChunk? =
             synchronized(lock) {
                 val dropped = if (chunks.size >= capacity) chunks.removeFirst() else null
+                if (dropped != null) producerDropCount++
                 chunks.addLast(chunk)
                 lock.notify()
                 dropped
             }
 
-        fun pollNow(): PcmChunk? =
+        /** Producer side: discard the oldest queued chunk. */
+        fun dropOldest(): PcmChunk? =
             synchronized(lock) {
-                chunks.removeFirstOrNull()
+                chunks.removeFirstOrNull()?.also { producerDropCount++ }
+            }
+
+        /**
+         * Consumer side: take the oldest queued chunk, unless the producer has discarded any
+         * since [seenDrops] was read. Checked and taken under one lock, so a flush cannot slip
+         * in between.
+         */
+        fun pollUnlessProducerDropped(seenDrops: Int): PcmChunk? =
+            synchronized(lock) {
+                if (producerDropCount != seenDrops) null else chunks.removeFirstOrNull()
             }
 
         @Throws(InterruptedException::class)
