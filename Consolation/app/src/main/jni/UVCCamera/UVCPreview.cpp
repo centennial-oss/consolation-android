@@ -200,6 +200,18 @@ static std::atomic<uint32_t> g_integrity_mismatch_render{0};
 
 #define	LOCAL_DEBUG 0
 #define PREVIEW_PIXEL_BYTES 4	// RGBA/RGBX
+
+/**
+ * Whether a locked window buffer has PREVIEW_PIXEL_BYTES per pixel; check before writing to it.
+ * Asking for RGBX is no guarantee: when a SurfaceView's surface is destroyed, Android disconnects
+ * it, which forgets the requested format.  Buffers then come in the SurfaceView's own, RGB_565 by
+ * default, and writing 4 bytes per pixel runs off the end of them.
+ */
+static inline bool window_buffer_is_rgbx(const ANativeWindow_Buffer *buffer) {
+	return buffer->bits && (buffer->format == WINDOW_FORMAT_RGBX_8888
+		|| buffer->format == WINDOW_FORMAT_RGBA_8888);
+}
+
 /** Enough headroom for queue + MJPEG decompress + RGBX convert + capture */
 #define FRAME_POOL_SZ (PREVIEW_QUEUE_MAX + 8)
 #define REQUEST_MODE_YUYV 0
@@ -323,6 +335,7 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
 	ENTER();
 	pthread_cond_init(&preview_sync, NULL);
 	pthread_mutex_init(&preview_mutex, NULL);
+	pthread_mutex_init(&transform_mutex, NULL);
 	pthread_mutex_init(&mTimelineMutex, NULL);
 	pthread_mutex_init(&preview_queue_mutex, NULL);
 	pthread_cond_init(&mjpeg_decode_sync, NULL);
@@ -730,6 +743,7 @@ UVCPreview::~UVCPreview() {
 	clearCaptureFrame();
 	clear_pool();
 	pthread_mutex_destroy(&preview_mutex);
+	pthread_mutex_destroy(&transform_mutex);
 	pthread_mutex_destroy(&mTimelineMutex);
 	pthread_mutex_destroy(&preview_queue_mutex);
 	pthread_cond_destroy(&preview_sync);
@@ -1327,13 +1341,13 @@ int UVCPreview::setPreviewTransform(int rotation_degrees, bool flip_h, bool flip
 	m[0] = fit_x * c * sx;   m[1] = -fit_y * sn * sx;  m[2] = 0.0f;	/* column 0 */
 	m[3] = fit_x * sn * sy;  m[4] = fit_y * c * sy;    m[5] = 0.0f;	/* column 1 */
 	m[6] = pan_x_ndc;        m[7] = pan_y_ndc;         m[8] = 1.0f;	/* column 2 */
-	pthread_mutex_lock(&preview_mutex);
+	pthread_mutex_lock(&transform_mutex);
 	memcpy(mPreviewXform, m, sizeof(mPreviewXform));
 	mPreviewFitX = fit_x;
 	mPreviewFitY = fit_y;
 	/* Kotlin re-sends the transform whenever the view's size changes. */
 	mPreviewSurfaceSizeDirty = true;
-	pthread_mutex_unlock(&preview_mutex);
+	pthread_mutex_unlock(&transform_mutex);
 	return 0;
 }
 
@@ -1473,12 +1487,14 @@ void UVCPreview::clearDisplay() {
 	{
 		if (LIKELY(mCaptureWindow)) {
 			if (LIKELY(ANativeWindow_lock(mCaptureWindow, &buffer, NULL) == 0)) {
-				uint8_t *dest = (uint8_t *)buffer.bits;
-				const size_t bytes = buffer.width * PREVIEW_PIXEL_BYTES;
-				const int stride = buffer.stride * PREVIEW_PIXEL_BYTES;
-				for (int i = 0; i < buffer.height; i++) {
-					memset(dest, 0, bytes);
-					dest += stride;
+				if (LIKELY(window_buffer_is_rgbx(&buffer))) {
+					uint8_t *dest = (uint8_t *)buffer.bits;
+					const size_t bytes = buffer.width * PREVIEW_PIXEL_BYTES;
+					const int stride = buffer.stride * PREVIEW_PIXEL_BYTES;
+					for (int i = 0; i < buffer.height; i++) {
+						memset(dest, 0, bytes);
+						dest += stride;
+					}
 				}
 				ANativeWindow_unlockAndPost(mCaptureWindow);
 			}
@@ -1489,12 +1505,14 @@ void UVCPreview::clearDisplay() {
 	{
 		if (LIKELY(mPreviewWindow)) {
 			if (LIKELY(ANativeWindow_lock(mPreviewWindow, &buffer, NULL) == 0)) {
-				uint8_t *dest = (uint8_t *)buffer.bits;
-				const size_t bytes = buffer.width * PREVIEW_PIXEL_BYTES;
-				const int stride = buffer.stride * PREVIEW_PIXEL_BYTES;
-				for (int i = 0; i < buffer.height; i++) {
-					memset(dest, 0, bytes);
-					dest += stride;
+				if (LIKELY(window_buffer_is_rgbx(&buffer))) {
+					uint8_t *dest = (uint8_t *)buffer.bits;
+					const size_t bytes = buffer.width * PREVIEW_PIXEL_BYTES;
+					const int stride = buffer.stride * PREVIEW_PIXEL_BYTES;
+					for (int i = 0; i < buffer.height; i++) {
+						memset(dest, 0, bytes);
+						dest += stride;
+					}
 				}
 				ANativeWindow_unlockAndPost(mPreviewWindow);
 			}
@@ -2552,6 +2570,15 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 	pthread_mutex_lock(window_mutex);
 	ANativeWindow *target = *window;
 	if (LIKELY(target)) {
+		float transform[9];
+		pthread_mutex_lock(&transform_mutex);
+		memcpy(transform, mPreviewXform, sizeof(transform));
+		const float fit_x = mPreviewFitX;
+		const float fit_y = mPreviewFitY;
+		bool size_dirty = mPreviewSurfaceSizeDirty;
+		mPreviewSurfaceSizeDirty = false;
+		pthread_mutex_unlock(&transform_mutex);
+
 		if (mGpuPreviewRenderer) {
 			/* The GPU path renders at the view's own size (1:1 with the screen);
 			 * only the CPU fallback below needs stream-sized buffers. */
@@ -2559,13 +2586,11 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 				ANativeWindow_setBuffersGeometry(target, 0, 0, previewFormat);
 				mPreviewGeomWidth = 0;
 				mPreviewGeomHeight = 0;
-				mPreviewSurfaceSizeDirty = true;
+				size_dirty = true;
 			}
-			if (mPreviewSurfaceSizeDirty) {
+			if (size_dirty)
 				mGpuPreviewRenderer->invalidateSurfaceSize();
-				mPreviewSurfaceSizeDirty = false;
-			}
-			mGpuPreviewRenderer->setTransform(mPreviewXform);
+			mGpuPreviewRenderer->setTransform(transform);
 			if (frame->frame_format != UVC_FRAME_FORMAT_MJPEG
 					&& mGpuPreviewRenderer->render(frame, target, frame_ready_ns)) {
 				rendered = true;
@@ -2612,10 +2637,10 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 		{
 			int32_t geom_w = (int32_t) frame->width;
 			int32_t geom_h = (int32_t) frame->height;
-			if (mPreviewFitX < 1.0f)
-				geom_w = std::max(geom_w, (int32_t) lroundf(frame->width / mPreviewFitX) & ~1);
-			if (mPreviewFitY < 1.0f)
-				geom_h = std::max(geom_h, (int32_t) lroundf(frame->height / mPreviewFitY) & ~1);
+			if (fit_x < 1.0f)
+				geom_w = std::max(geom_w, (int32_t) lroundf(frame->width / fit_x) & ~1);
+			if (fit_y < 1.0f)
+				geom_h = std::max(geom_h, (int32_t) lroundf(frame->height / fit_y) & ~1);
 			if (geom_w != mPreviewGeomWidth || geom_h != mPreviewGeomHeight) {
 				ANativeWindow_setBuffersGeometry(target, geom_w, geom_h, previewFormat);
 				mPreviewGeomWidth = geom_w;
@@ -2627,7 +2652,11 @@ bool UVCPreview::renderFrameDirectToSurface(uvc_frame_t *frame,
 		if (LIKELY(ANativeWindow_lock(target, &buffer, NULL) == 0)) {
 			if (surface_wait_ns)
 				*surface_wait_ns += processing_now_ns() - lock_start_ns;
-			if (LIKELY(buffer.bits && buffer.width >= (int32_t) frame->width &&
+			if (UNLIKELY(!window_buffer_is_rgbx(&buffer))) {
+				/* The window lost its geometry: have the next frame set it again. */
+				mPreviewGeomWidth = 0;
+				mPreviewGeomHeight = 0;
+			} else if (LIKELY(buffer.width >= (int32_t) frame->width &&
 					buffer.height >= (int32_t) frame->height)) {
 				const size_t row_bytes = (size_t) buffer.stride * PREVIEW_PIXEL_BYTES;
 				const size_t off_x = (size_t) (buffer.width - (int32_t) frame->width) / 2;
@@ -3087,6 +3116,11 @@ int copyToSurface(uvc_frame_t *frame, ANativeWindow **window,
 		if (LIKELY(ANativeWindow_lock(*window, &buffer, NULL) == 0)) {
 			if (surface_wait_ns)
 				*surface_wait_ns += processing_now_ns() - lock_start_ns;
+			if (UNLIKELY(!window_buffer_is_rgbx(&buffer))) {
+				/* Nothing can be drawn, but a locked buffer has to be posted. */
+				ANativeWindow_unlockAndPost(*window);
+				return -1;
+			}
 			// source = frame data
 			const uint8_t *src = (uint8_t *)frame->data;
 			const uint32_t expected_step = frame->width * PREVIEW_PIXEL_BYTES;

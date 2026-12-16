@@ -123,6 +123,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import java.util.Locale
@@ -459,15 +460,13 @@ class MainActivity : ComponentActivity() {
                             if (!deviceStillPresent) {
                                 Log.i(
                                     PLAYBACK_DIAG_TAG,
-                                    "watch session device gone (unplug/refresh) → abandon + async unbind",
+                                    "watch session device gone (unplug/refresh) → retire session and unbind",
                                 )
                                 previewBackend.prepareForUsbRemoval()
                                 replacePreviewTextureAfterUsbRemoval()
                                 captureEngine.abandonWatchSessionDueToUsbRemoval()
                                 captureEngine.updateReadyState(hasDevices = devices.isNotEmpty())
-                                lifecycleScope.launch(Dispatchers.IO) {
-                                    previewBackend.unbindPreviewSurface()
-                                }
+                                previewBackend.unbindPreviewSurface()
                             }
                         }
                         updateUiForState(devices, captureEngine.state.value)
@@ -712,7 +711,7 @@ class MainActivity : ComponentActivity() {
             "refreshResolutions: scheduling probe id=${device.id} name=${device.name}",
         )
         resolutionProbeJob = lifecycleScope.launch {
-            val sizes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val sizes = runInterruptible(Dispatchers.IO) {
                 previewBackend.probeSupportedSizes(device)
             }
             if (selectedDevice?.id != device.id) {
@@ -1433,7 +1432,7 @@ class MainActivity : ComponentActivity() {
             val snapshotFormat = selectedFormat
             val snapshotProbedEmpty = probedFormatSizes.isEmpty()
 
-            val prep = withContext(Dispatchers.IO) {
+            val prep = runInterruptible(Dispatchers.IO) {
                 previewBackend.configureSession(device)
 
                 var format = snapshotFormat
@@ -1473,7 +1472,7 @@ class MainActivity : ComponentActivity() {
                     } ?: seed
                 }
                 if (format == null) {
-                    return@withContext WatchSessionPrep(null, newProbed ?: emptyList(), pixelPreference)
+                    return@runInterruptible WatchSessionPrep(null, newProbed ?: emptyList(), pixelPreference)
                 }
 
                 val fps = try {
@@ -1557,12 +1556,9 @@ class MainActivity : ComponentActivity() {
         cancelConnectingWatchdog()
         hasRetriedConnectingSession = false
         updatePlayActionInProgress(false)
-        lifecycleScope.launch(Dispatchers.IO) {
-            // Force a hard native reset before returning to startup so the next Play attempt
-            // does not block in stopUvcStreamingBlocking waiting for a wedged teardown.
-            previewBackend.prepareForUsbRemoval()
-            previewBackend.unbindPreviewSurface()
-        }
+        // Register the failed session's cleanup before another Play can start.
+        previewBackend.prepareForUsbRemoval()
+        previewBackend.unbindPreviewSurface()
         captureEngine.setFailed(message)
         showBlockingErrorDialog(message)
     }

@@ -323,7 +323,7 @@ struct uvc_stream_handle {
 
   /** if true, stream is running (streaming video to host).  Cleared by
    * uvc_stream_stop() and also by the USB thread when the device vanishes. */
-  uint8_t running;
+  uint8_t running;  /* Access only through the atomic helpers in stream.c. */
   /** Set by a successful-enough uvc_stream_start*(): threads and transfers
    * exist and uvc_stream_stop() still owes their teardown.  Unlike `running`
    * only the starting/stopping thread writes it, so a device unplug cannot
@@ -419,6 +419,7 @@ struct uvc_stream_handle {
   uint8_t out_slot, hold_slot;
   pthread_mutex_t cb_mutex;
   pthread_cond_t cb_cond;
+  unsigned int active_callbacks;  /* Atomic count, high bit set during stop (stream.c). */
   pthread_t cb_thread;
   pthread_t stall_recovery_thread;
   uint8_t stall_recovery_thread_started;

@@ -30,7 +30,6 @@ import org.centennialoss.consolation.usb.UsbCaptureDeviceRepository
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.Locale
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -64,7 +63,28 @@ class UvccameraLibPreviewBackend(
     private var xformFitX = 1f
     private var xformFitY = 1f
 
-    private var usbMonitorRef: USBMonitor? = null
+    // Only protect ownership changes and queue submission here. No USB calls or joins.
+    private val sessionLock = Any()
+
+    private class PreviewSession {
+        val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, UVC_PREVIEW_THREAD_NAME).apply { isDaemon = true }
+        }
+        @Volatile var retired = false
+        @Volatile var camera: UVCCamera? = null
+        var monitor: USBMonitor? = null
+        var cachedDevice: UsbDevice? = null
+        var previewRunning = false
+        val h264DecoderLock = Any()
+        var h264Decoder: MediaCodec? = null
+        var h264OutputSurfaceOwned = false
+        var h264OutputSurface: Surface? = null
+        var h264FramePtsUs = 0L
+    }
+
+    @Volatile
+    private var session = PreviewSession()
+    private val uvcCamera: UVCCamera? get() = session.camera
 
     private var targetWidth = -1
     private var targetHeight = -1
@@ -87,15 +107,9 @@ class UvccameraLibPreviewBackend(
     private var actualFps = 0
     private var droppedFrames = 0
 
-    /**
-     * Device last passed to [USBMonitor.openDevice] for preview; kept so we can
-     * [USBMonitor.releaseCachedDevice] when the cable is pulled even if [UsbManager] no longer
-     * lists the device.
-     */
-    private var monitorCachedUsbDevice: UsbDevice? = null
-
-    private fun ensureUsbMonitor(): USBMonitor {
-        val existing = usbMonitorRef
+    private fun ensureUsbMonitor(owner: PreviewSession = session): USBMonitor = synchronized(owner) {
+        check(!owner.retired) { "Preview session retired" }
+        val existing = owner.monitor
         if (existing != null) {
             if (!existing.isRegistered) {
                 runCatching { existing.register() }
@@ -103,6 +117,10 @@ class UvccameraLibPreviewBackend(
             }
             return existing
         }
+        createUsbMonitor().also { owner.monitor = it }
+    }
+
+    private fun createUsbMonitor(): USBMonitor {
         val created = USBMonitor(
             appContext,
             object : USBMonitor.OnDeviceConnectListener {
@@ -122,20 +140,8 @@ class UvccameraLibPreviewBackend(
         )
         runCatching { created.register() }
             .onFailure { Log.w(logTag, "USBMonitor.register failed", it) }
-        usbMonitorRef = created
         return created
     }
-
-    @Volatile
-    private var uvcCamera: UVCCamera? = null
-    @Volatile
-    private var previewRunning: Boolean = false
-    private val h264DecoderLock = Any()
-    private var h264Decoder: MediaCodec? = null
-    /** True when [h264OutputSurface] was created by us (TextureView path) and must be released. */
-    private var h264OutputSurfaceOwned = false
-    private var h264OutputSurface: Surface? = null
-    private var h264FramePtsUs = 0L
 
     private val captureAudioRef = AtomicReference<UsbCaptureAudioLoop?>(null)
     private var lastPreviewStartFailed: Boolean = false
@@ -156,7 +162,10 @@ class UvccameraLibPreviewBackend(
     private var captureAudioFailureListener: (() -> Unit)? = null
 
     /** What the first video frame of the session should start audio for; replaced whole. */
-    private class PendingAudio(val usbDevice: UsbDevice, val camera: UVCCamera, val generation: Long)
+    private class PendingAudio(val usbDevice: UsbDevice, val camera: UVCCamera, val generation: Long) {
+        // A late stats read or callback can only mark the playback it started with.
+        val firstFrame = AtomicBoolean(false)
+    }
 
     @Volatile
     private var pendingAudio: PendingAudio? = null
@@ -184,26 +193,12 @@ class UvccameraLibPreviewBackend(
     private var frameTimelineEnabled: Boolean = false
 
     /**
-     * Preview connect/startPreview must never block the main thread (Input ANR). SurfaceTexture is
-     * captured on the main looper, then USB/native work runs here.
-     * All UVC teardown must be serialized on this thread with preview start so IO-thread stops
-     * cannot race open/destroy; see [stopUvcStreamingBlocking].
-     */
-    private var uvcPreviewExecutor: ExecutorService = newPreviewExecutor()
-
-    private fun newPreviewExecutor(): ExecutorService =
-        Executors.newSingleThreadExecutor { r ->
-            Thread(r, UVC_PREVIEW_THREAD_NAME).apply { isDaemon = true }
-        }
-
-    /**
      * Incremented when tearing down preview so a delayed USB-audio start is ignored.
      * Also compare after [UsbCaptureAudioLoop.start] races with stop.
      * Bumped and read on different threads.
      */
     private val playbackGeneration = AtomicLong(0L)
 
-    private val loggedFirstVideoFrame = AtomicBoolean(false)
     private var lastNativeEndToEndLatencyAvgMs: Double = 0.0
     private var lastNativeQueuedAvgFrames: Double = 0.0
     private var lastNativePayloadAvgKb: Double = 0.0
@@ -291,11 +286,7 @@ class UvccameraLibPreviewBackend(
     }
 
     override fun prepareForUsbRemoval() {
-        monitorCachedUsbDevice?.let { dev ->
-            runCatching { ensureUsbMonitor().releaseCachedDevice(dev) }
-                .onFailure { Log.w(logTag, "prepareForUsbRemoval: releaseCachedDevice", it) }
-        }
-        abandonNativeState("usb removal during playback")
+        retireSession("USB removal or failed connection")
     }
 
     override fun configureSession(preferredDevice: CaptureDevice?) {
@@ -307,21 +298,17 @@ class UvccameraLibPreviewBackend(
         this.preferredDevice = preferredDevice
         val usbDev = preferredDevice?.let { usbRepository.resolveUsbDevice(it) }
         if (usbDev != null) {
+            // USBFS_RESET affects the old session too. Wait before touching the device.
+            awaitEarlierDisposals()
             // Drop cached UsbDeviceConnection so the next open isn't stuck on an alt-setting /
             // bandwidth state after switching frame rates (e.g. 1080p30 → 1080p60).
             ensureUsbMonitor().releaseCachedDevice(usbDev)
-            try {
-                Thread.sleep(POST_USB_RELEASE_SETTLE_MS)
-            } catch (_: InterruptedException) {
-            }
+            Thread.sleep(POST_USB_RELEASE_SETTLE_MS)
             val resetRc = kernelUsbResetIfPossible(usbDev)
             if (resetRc != 0) {
                 Log.w(logTag, "configureSession: USBFS_RESET rc=$resetRc (continuing)")
             }
-            try {
-                Thread.sleep(POST_USB_RESET_SETTLE_MS)
-            } catch (_: InterruptedException) {
-            }
+            Thread.sleep(POST_USB_RESET_SETTLE_MS)
         }
     }
 
@@ -445,9 +432,7 @@ class UvccameraLibPreviewBackend(
      * [target] must be the active view surface (typically obtained on the main thread).
      */
     private fun requestStartPreview(target: PreviewTarget) {
-        uvcPreviewExecutor.execute {
-            startPreviewIfReadyWithSurface(target)
-        }
+        submitPreview { startPreviewIfReadyWithSurface(target) }
     }
 
     override fun probeSupportedSizes(device: CaptureDevice): List<Size> {
@@ -502,138 +487,54 @@ class UvccameraLibPreviewBackend(
             "probeSupportedSizes: descriptor probe empty, falling back to native libuvc open",
         )
 
-        // Drop any preview native camera and the cached UsbDeviceConnection so we never reuse a
-        // stuck libusb session (release_interface errno 22 / open result -99).
-        stopUvcStreamingBlocking()
-
         var sawOpenFailure = false
-        // Fresh monitor: stop/removal recovery may have destroyed [usbMonitorRef].
-        var monitor = ensureUsbMonitor()
-        monitor.releaseCachedDevice(usbDevice)
-        try {
-            Thread.sleep(PROBE_AFTER_RELEASE_MS)
-        } catch (_: InterruptedException) {
-        }
-        val probeResetRc = kernelUsbResetIfPossible(usbDevice)
-        if (probeResetRc != 0) {
-            Log.w(probeLogTag, "probeSupportedSizes: USBFS_RESET rc=$probeResetRc (continuing)")
-        }
-        try {
-            Thread.sleep(POST_USB_RESET_SETTLE_MS)
-        } catch (_: InterruptedException) {
-        }
-
         repeat(PROBE_MAX_ATTEMPTS) { attemptIndex ->
             val attemptNum = attemptIndex + 1
+            // Wait before registering each attempt so retries never wait on themselves.
+            stopUvcStreamingBlocking()
+            val owner = session
+            awaitEarlierDisposals(owner)
             try {
-                if (attemptNum > 1) {
-                    Log.i(
-                        probeLogTag,
-                        "probeSupportedSizes: retry attempt=$attemptNum/$PROBE_MAX_ATTEMPTS after USB reset",
-                    )
-                    stopUvcStreamingBlocking()
-                    monitor = ensureUsbMonitor()
-                    Thread.sleep(PROBE_RETRY_DELAY_MS * attemptNum)
-                    monitor.releaseCachedDevice(usbDevice)
+                pendingDisposals.trackProbe {
+                    if (attemptNum > 1) Thread.sleep(PROBE_RETRY_DELAY_MS * attemptNum)
+                    if (owner.retired) throw InterruptedException("Session retired")
+                    ensureUsbMonitor(owner).releaseCachedDevice(usbDevice)
+                    Thread.sleep(PROBE_AFTER_RELEASE_MS)
+                    if (owner.retired) throw InterruptedException("Session retired")
+                    val resetRc = kernelUsbResetIfPossible(usbDevice)
+                    if (resetRc != 0) {
+                        Log.w(probeLogTag, "probeSupportedSizes: USBFS_RESET rc=$resetRc (continuing)")
+                    }
+                    Thread.sleep(POST_USB_RESET_SETTLE_MS)
+                    Thread.sleep(PROBE_AFTER_RELEASE_MS)
+                    if (owner.retired) throw InterruptedException("Session retired")
+
+                    // Retirement can destroy the preview monitor while native open is blocked.
+                    // Keep the probe connection alive until its camera has been destroyed.
+                    val monitor = createUsbMonitor()
                     try {
-                        Thread.sleep(PROBE_AFTER_RELEASE_MS)
-                    } catch (_: InterruptedException) {
-                    }
-                    val retryResetRc = kernelUsbResetIfPossible(usbDevice)
-                    if (retryResetRc != 0) {
-                        Log.w(
-                            probeLogTag,
-                            "probeSupportedSizes: retry USBFS_RESET rc=$retryResetRc (continuing)",
-                        )
-                    }
-                    try {
-                        Thread.sleep(POST_USB_RESET_SETTLE_MS)
-                    } catch (_: InterruptedException) {
+                        val controlBlock = monitor.openDevice(usbDevice)
+                        val camera = UVCCamera()
+                        try {
+                            try {
+                                camera.open(controlBlock)
+                            } catch (e: Exception) {
+                                sawOpenFailure = true
+                                throw e
+                            }
+                            if (owner.retired) throw InterruptedException("Session retired")
+                            val sizes = readProbeSizes(camera, attemptNum, t0)
+                            lastProbeOpenFailed = false
+                            return sizes
+                        } finally {
+                            runCatching { camera.destroy() }
+                        }
+                    } finally {
+                        monitor.destroy()
                     }
                 }
-
-                monitor.releaseCachedDevice(usbDevice)
-                Thread.sleep(PROBE_AFTER_RELEASE_MS)
-
-                val afterOpenMs = SystemClock.elapsedRealtime() - t0
-                val controlBlock = monitor.openDevice(usbDevice)
-                Log.i(
-                    probeLogTag,
-                    "probeSupportedSizes: openDevice attempt=$attemptNum afterMs=$afterOpenMs",
-                )
-
-                val camera = UVCCamera()
-                try {
-                    camera.open(controlBlock)
-                } catch (openErr: Exception) {
-                    sawOpenFailure = true
-                    Log.w(
-                        probeLogTag,
-                        "probeSupportedSizes: UVCCamera.open failed attempt=$attemptNum",
-                        openErr,
-                    )
-                    runCatching { camera.destroy() }
-                    monitor.releaseCachedDevice(usbDevice)
-                    return@repeat
-                }
-
-                try {
-                    Log.i(
-                        probeLogTag,
-                        "probeSupportedSizes: UVCCamera.open ok attempt=$attemptNum totalMs=${SystemClock.elapsedRealtime() - t0}",
-                    )
-
-                    Thread.sleep(600)
-                    camera.checkSupportFlag(0)
-                    Log.i(
-                        probeLogTag,
-                        "probeSupportedSizes: after sleep+checkSupportFlag totalMs=${SystemClock.elapsedRealtime() - t0}",
-                    )
-
-                    logDescriptorJsonToLogcat(camera)
-
-                    val raw = camera.supportedSizeList
-                    Log.i(
-                        probeLogTag,
-                        "probeSupportedSizes: supportedSizeList size=${raw.size} (empty=${raw.isEmpty()}) " +
-                            "totalMs=${SystemClock.elapsedRealtime() - t0}",
-                    )
-                    raw.forEachIndexed { index, size ->
-                        Log.i(probeLogTag, "probeSupportedSizes: raw[$index] $size")
-                    }
-
-                    val copies = raw.map { Size(it) }
-                    copies.forEachIndexed { index, size ->
-                        val fpsTry = runCatching { size.getCurrentFrameRate() }
-                        Log.i(
-                            probeLogTag,
-                            "probeSupportedSizes: copy[$index] w=${size.width} h=${size.height} " +
-                                "format=${frameFormatName(size.frame_type)} frame_type=${size.frame_type} " +
-                                "uvcType=${uvcFormatSubtypeName(size.type)} type=${size.type} " +
-                                "index=${size.index} frameIntervalType=${size.frameIntervalType} " +
-                                "frameIntervalIndex=${size.frameIntervalIndex} " +
-                                "currentFps=${fpsTry.getOrNull()} currentFpsErr=${fpsTry.exceptionOrNull()?.message}",
-                        )
-                    }
-
-                    if (copies.isEmpty()) {
-                        Log.w(
-                            probeLogTag,
-                            "probeSupportedSizes: supportedSizeList empty after native parse — " +
-                                "see ConsolationUvcNative / uvc_descriptors_json chunks above",
-                        )
-                    }
-
-                    Log.i(
-                        probeLogTag,
-                        "probeSupportedSizes: END ok copies=${copies.size} totalMs=${SystemClock.elapsedRealtime() - t0}",
-                    )
-                    lastProbeOpenFailed = false
-                    return copies
-                } finally {
-                    runCatching { camera.destroy() }
-                    monitor.releaseCachedDevice(usbDevice)
-                }
+            } catch (e: InterruptedException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(
                     probeLogTag,
@@ -641,7 +542,7 @@ class UvccameraLibPreviewBackend(
                         "afterMs=${SystemClock.elapsedRealtime() - t0}",
                     e,
                 )
-                runCatching { ensureUsbMonitor().releaseCachedDevice(usbDevice) }
+                if (owner.retired) throw InterruptedException("Session retired")
             }
         }
 
@@ -651,6 +552,60 @@ class UvccameraLibPreviewBackend(
             "probeSupportedSizes: FAILED all attempts capture id=${device.id} name=${device.name} openFail=$sawOpenFailure",
         )
         return emptyList()
+    }
+
+    private fun readProbeSizes(camera: UVCCamera, attemptNum: Int, t0: Long): List<Size> {
+        Log.i(
+            probeLogTag,
+            "probeSupportedSizes: UVCCamera.open ok attempt=$attemptNum totalMs=${SystemClock.elapsedRealtime() - t0}",
+        )
+
+        Thread.sleep(600)
+        camera.checkSupportFlag(0)
+        Log.i(
+            probeLogTag,
+            "probeSupportedSizes: after sleep+checkSupportFlag totalMs=${SystemClock.elapsedRealtime() - t0}",
+        )
+
+        logDescriptorJsonToLogcat(camera)
+
+        val raw = camera.supportedSizeList
+        Log.i(
+            probeLogTag,
+            "probeSupportedSizes: supportedSizeList size=${raw.size} (empty=${raw.isEmpty()}) " +
+                "totalMs=${SystemClock.elapsedRealtime() - t0}",
+        )
+        raw.forEachIndexed { index, size ->
+            Log.i(probeLogTag, "probeSupportedSizes: raw[$index] $size")
+        }
+
+        val copies = raw.map { Size(it) }
+        copies.forEachIndexed { index, size ->
+            val fpsTry = runCatching { size.getCurrentFrameRate() }
+            Log.i(
+                probeLogTag,
+                "probeSupportedSizes: copy[$index] w=${size.width} h=${size.height} " +
+                    "format=${frameFormatName(size.frame_type)} frame_type=${size.frame_type} " +
+                    "uvcType=${uvcFormatSubtypeName(size.type)} type=${size.type} " +
+                    "index=${size.index} frameIntervalType=${size.frameIntervalType} " +
+                    "frameIntervalIndex=${size.frameIntervalIndex} " +
+                    "currentFps=${fpsTry.getOrNull()} currentFpsErr=${fpsTry.exceptionOrNull()?.message}",
+            )
+        }
+
+        if (copies.isEmpty()) {
+            Log.w(
+                probeLogTag,
+                "probeSupportedSizes: supportedSizeList empty after native parse — " +
+                    "see ConsolationUvcNative / uvc_descriptors_json chunks above",
+            )
+        }
+
+        Log.i(
+            probeLogTag,
+            "probeSupportedSizes: END ok copies=${copies.size} totalMs=${SystemClock.elapsedRealtime() - t0}",
+        )
+        return copies
     }
 
     override fun getSupportedSizes(): List<Size> {
@@ -688,29 +643,28 @@ class UvccameraLibPreviewBackend(
         captureAudioFailureListener = listener
     }
 
-    override fun hasReceivedFirstVideoFrame(): Boolean = loggedFirstVideoFrame.get()
+    override fun hasReceivedFirstVideoFrame(): Boolean = pendingAudio?.firstFrame?.get() == true
 
     override fun setFrameTimelineEnabled(enabled: Boolean) {
         if (frameTimelineEnabled == enabled) return
         frameTimelineEnabled = enabled
         // Camera calls belong on the preview executor; a session starting later reads the field.
-        runCatching {
-            uvcPreviewExecutor.execute { uvcCamera?.setFrameTimelineEnabled(frameTimelineEnabled) }
-        }
+        submitPreview { camera?.setFrameTimelineEnabled(frameTimelineEnabled) }
     }
 
     override fun getTelemetry(): TelemetrySnapshot {
         val now = System.currentTimeMillis()
         val elapsed = now - lastTelemetryTime
         if (elapsed >= 1000) {
-            val processingStats = uvcCamera?.getAndResetProcessingStats() ?: EMPTY_PROCESSING_STATS
+            val playback = pendingAudio
+            val processingStats = playback?.camera?.getAndResetProcessingStats() ?: EMPTY_PROCESSING_STATS
             val nativeFrameCount = processingStats.getOrElse(9) { 0L }.toInt()
             val callbackFrameCount = frameCount.getAndSet(0)
             val observedFrames = if (nativeFrameCount > 0) nativeFrameCount else callbackFrameCount
             actualFps = (observedFrames * 1000 / elapsed).toInt()
-            if (nativeFrameCount > 0 && loggedFirstVideoFrame.compareAndSet(false, true)) {
+            if (nativeFrameCount > 0 && playback != null && playback.firstFrame.compareAndSet(false, true)) {
                 Log.i(logTag, "playback: first video frame observed via native preview stats")
-                pendingAudio?.let { scheduleDeferredUsbAudio(it.usbDevice, it.camera, it.generation) }
+                scheduleDeferredUsbAudio(playback.usbDevice, playback.camera, playback.generation)
             }
             lastTelemetryTime = now
             droppedFrames += processingStats.getOrElse(12) { 0L }.toInt()
@@ -824,18 +778,28 @@ class UvccameraLibPreviewBackend(
         // Same here, handle in UI layer with scaleX/scaleY.
     }
 
+    /**
+     * Returns at once: this runs on the main thread, and stopping can take seconds. The next
+     * backend in this process (the activity may be getting recreated) waits for the stop to end
+     * before it opens the device; see [awaitEarlierDisposals].
+     */
     override fun dispose() {
         detachPreviewViews()
-        val stopped = uvcPreviewExecutor.submit {
-            stopUvcStreamingBody()
+        retireSession("dispose", disposing = true)
+    }
+
+    /** Wait on an IO thread before resetting or opening the device. */
+    @Throws(InterruptedException::class)
+    private fun awaitEarlierDisposals(owner: PreviewSession = session) {
+        val t0 = SystemClock.elapsedRealtime()
+        val released = pendingDisposals.await(DISPOSAL_WAIT_TIMEOUT_MS) { !owner.retired }
+        if (owner.retired) throw InterruptedException("Session retired")
+        val waitedMs = SystemClock.elapsedRealtime() - t0
+        if (!released) {
+            Log.w(logTag, "playback: earlier session still stopping after ${waitedMs}ms; opening anyway")
+        } else if (waitedMs > 0) {
+            Log.i(logTag, "playback: waited ${waitedMs}ms for an earlier session to stop")
         }
-        try {
-            stopped.get(8, TimeUnit.SECONDS)
-        } catch (_: Exception) {
-        }
-        usbMonitorRef?.destroy()
-        usbMonitorRef = null
-        uvcPreviewExecutor.shutdown()
     }
 
     /** Logs full libuvc descriptor JSON in chunks (Logcat line limit). Tag ConsolationUvcProbe. */
@@ -856,7 +820,7 @@ class UvccameraLibPreviewBackend(
     /**
      * Main looper. The native preview put its first frame of the session on screen: start USB
      * audio after the usual settle delay. The telemetry poll and the fallback timer remain as
-     * backups; [loggedFirstVideoFrame] lets only one of them start it.
+     * backups; [PendingAudio.firstFrame] lets only one of them start it.
      */
     private fun onFirstVideoFramePresented(
         usbDevice: UsbDevice,
@@ -865,7 +829,8 @@ class UvccameraLibPreviewBackend(
         sessionStartMs: Long,
     ) {
         if (genAtPreviewStart != playbackGeneration.get()) return
-        if (!loggedFirstVideoFrame.compareAndSet(false, true)) return
+        val playback = pendingAudio ?: return
+        if (playback.camera !== camera || !playback.firstFrame.compareAndSet(false, true)) return
         Log.i(
             logTag,
             "playback: first video frame presented (native notification) msSinceSessionStart=" +
@@ -938,7 +903,11 @@ class UvccameraLibPreviewBackend(
                 audioLoop.stop()
                 return@Runnable
             }
-            if (!captureAudioRef.compareAndSet(null, audioLoop)) {
+            val attached = synchronized(sessionLock) {
+                genAtPreviewStart == playbackGeneration.get() && uvcCamera === camera &&
+                    captureAudioRef.compareAndSet(null, audioLoop)
+            }
+            if (!attached) {
                 Log.w(
                     logTag,
                     "playback: USB audio duplicate attach; stopping stray loop gen=$genAtPreviewStart",
@@ -974,18 +943,14 @@ class UvccameraLibPreviewBackend(
         deferredAudioFallbackRunnable = null
     }
 
-    /**
-     * Must run on [uvcPreviewExecutor] only. Do not use [synchronized] on this object across
-     * native start/stop: the main thread posts delayed USB-audio runnables that must never block
-     * behind a held monitor (frozen UI when native startPreview blocks).
-     */
-    private fun startPreviewIfReadyWithSurface(target: PreviewTarget) {
+    /** Camera calls run on the owning session's executor, including its final cleanup. */
+    private fun PreviewSession.startPreviewIfReadyWithSurface(target: PreviewTarget) {
         val tSession = SystemClock.elapsedRealtime()
         Log.i(
             logTag,
             "playback: startPreviewIfReady enter gen=${playbackGeneration.get()} thread=${Thread.currentThread().name}",
         )
-        if (previewRunning && uvcCamera != null) {
+        if (previewRunning && camera != null) {
             Log.i(logTag, "playback: startPreviewIfReady skip already running")
             return
         }
@@ -1006,6 +971,12 @@ class UvccameraLibPreviewBackend(
             Log.d(logTag, "playback: abort no preview view")
             return
         }
+        try {
+            awaitEarlierDisposals(this)
+        } catch (_: InterruptedException) {
+            Log.i(logTag, "playback: abort, session abandoned before UVC open")
+            return
+        }
         if (!isCurrentTarget(target)) {
             Log.i(logTag, "playback: abort stale preview surface before UVC open")
             return
@@ -1013,19 +984,25 @@ class UvccameraLibPreviewBackend(
 
         try {
             val genAtPreviewStart = playbackGeneration.get()
-            monitorCachedUsbDevice = usbDevice
+            cachedDevice = usbDevice
             var t1 = SystemClock.elapsedRealtime()
-            val camera = uvcCamera ?: run {
+            val camera = this.camera ?: run {
                 Log.i(logTag, "playback: opening UVC device…")
-                val controlBlock = ensureUsbMonitor().openDevice(usbDevice)
+                val controlBlock = ensureUsbMonitor(this).openDevice(usbDevice)
                 Log.i(logTag, "playback: openDevice ${SystemClock.elapsedRealtime() - t1}ms")
                 t1 = SystemClock.elapsedRealtime()
                 val c = UVCCamera()
-                c.open(controlBlock)
+                try {
+                    c.open(controlBlock)
+                } catch (e: Exception) {
+                    runCatching { c.destroy() }
+                    throw e
+                }
                 Log.i(logTag, "playback: UVCCamera.open ${SystemClock.elapsedRealtime() - t1}ms")
                 c
             }
-            uvcCamera = camera
+            this.camera = camera
+            if (retired) return
 
             val listed = camera.supportedSizeList
             val fps = if (targetFps > 0) targetFps else 30
@@ -1097,6 +1074,7 @@ class UvccameraLibPreviewBackend(
                 throw IllegalStateException("no compatible preview format found for ${width}x${height}@${fps}")
             }
 
+            if (retired) return
             currentWidth = width
             currentHeight = height
             currentFpsConfigured = fps
@@ -1140,13 +1118,17 @@ class UvccameraLibPreviewBackend(
                 }
             }
 
-            loggedFirstVideoFrame.set(false)
-            pendingAudio = PendingAudio(usbDevice, camera, genAtPreviewStart)
+            val playback = PendingAudio(usbDevice, camera, genAtPreviewStart)
+            synchronized(sessionLock) {
+                if (retired) return
+                pendingAudio = playback
+            }
             if (selectedFrameFormat == UVCCamera.FRAME_FORMAT_H264) {
                 camera.setPreviewFrameCallback({ frame ->
+                    if (retired) return@setPreviewFrameCallback
                     queueH264Frame(frame)
                     frameCount.incrementAndGet()
-                    if (loggedFirstVideoFrame.compareAndSet(false, true)) {
+                    if (playback.firstFrame.compareAndSet(false, true)) {
                         Log.i(
                             logTag,
                             "playback: first video frame callback msSinceSessionStart=" +
@@ -1190,18 +1172,20 @@ class UvccameraLibPreviewBackend(
                         onFirstVideoFramePresented(usbDevice, camera, genAtPreviewStart, tSession)
                     }
                 }
-                firstFrameSignal.getAndSet(signal)?.cancel()
+                synchronized(sessionLock) {
+                    if (retired) return
+                    firstFrameSignal.getAndSet(signal)?.cancel()
+                }
                 camera.setFirstFrameListener(signal)
             }
 
             camera.setFrameTimelineEnabled(frameTimelineEnabled)
 
             t1 = SystemClock.elapsedRealtime()
+            if (retired) return
             camera.startPreview()
             previewRunning = true
             Log.i(logTag, "playback: startPreview native ${SystemClock.elapsedRealtime() - t1}ms")
-
-            uvcCamera = camera
 
             Log.i(
                 logTag,
@@ -1209,126 +1193,116 @@ class UvccameraLibPreviewBackend(
             )
         } catch (failure: Exception) {
             Log.e(logTag, "UVC preview failed", failure)
+            if (retired) return
             lastPreviewStartFailed = true
             previewRunning = false
             stopUvcStreamingBody()
         }
     }
 
-    private fun stopUvcStreamingAsync() {
-        uvcPreviewExecutor.execute {
-            stopUvcStreamingBody()
+    private fun submitPreview(work: PreviewSession.() -> Unit) {
+        synchronized(sessionLock) {
+            val owner = session
+            if (owner.retired) return
+            owner.executor.execute { if (!owner.retired) owner.work() }
         }
     }
 
-    /**
-     * Waits until preview teardown finishes on [uvcPreviewExecutor]. Call from IO/probe threads,
-     * never from the main thread with a long timeout.
-     */
+    private fun stopUvcStreamingAsync() {
+        submitPreview { stopUvcStreamingBody() }
+    }
+
+    /** Cancelling a probe interrupts only its wait. The serialized stop still owns the camera. */
+    @Throws(InterruptedException::class)
     private fun stopUvcStreamingBlocking() {
-        if (Thread.currentThread().name == UVC_PREVIEW_THREAD_NAME) {
-            stopUvcStreamingBody()
-            return
-        }
-        val future = uvcPreviewExecutor.submit {
-            stopUvcStreamingBody()
+        if (Thread.interrupted()) throw InterruptedException()
+        val (owner, future) = synchronized(sessionLock) {
+            val current = session
+            if (current.retired) return
+            current to current.executor.submit { current.stopUvcStreamingBody() }
         }
         try {
             future.get(STOP_JOIN_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (e: InterruptedException) {
+            throw e
         } catch (e: Exception) {
             Log.e(logTag, "playback: stopUvcStreamingBlocking wait failed", e)
-            future.cancel(true)
-            abandonNativeState("stop timeout")
+            retireSession("stop failed or timed out", expected = owner)
         }
     }
 
-    /**
-     * When [stopUvcStreamingBody] cannot be trusted to complete (unplug during blocking JNI,
-     * wedged libusb, or an explicit hot-removal fast path), abandon the executor/native refs
-     * and rebuild [USBMonitor].
-     * Otherwise the next [probeSupportedSizes]/play keeps a stale [UVCCamera] or a destroyed
-     * monitor ([UsbDevice.openDevice] on "already destroyed").
-     */
-    private fun abandonNativeState(reason: String) {
-        Log.w(logTag, "playback: abandonNativeState reason=$reason — executor + native refs + USBMonitor reset")
-        val oldExec = uvcPreviewExecutor
-        uvcPreviewExecutor = newPreviewExecutor()
-        oldExec.shutdownNow()
-
-            playbackGeneration.incrementAndGet()
-            firstFrameSignal.getAndSet(null)?.cancel()
-            cancelDeferredAudio()
-            pendingAudio = null
-            runCatching { captureAudioRef.getAndSet(null)?.stop() }
-
-        previewRunning = false
-        uvcCamera = null
-        stopH264Decoder()
-        loggedFirstVideoFrame.set(false)
-        resetTelemetryCounters()
-        monitorCachedUsbDevice = null
-
-        val deadMonitor = usbMonitorRef
-        usbMonitorRef = null
-        runCatching { deadMonitor?.destroy() }
-            .onFailure { Log.w(logTag, "USBMonitor.destroy during abandonNativeState", it) }
-    }
-
-    private fun stopUvcStreamingBody() {
-        val tWhole = SystemClock.elapsedRealtime()
+    /** Called under sessionLock. Stop the detached audio loop outside the lock. */
+    private fun detachPlayback(): UsbCaptureAudioLoop? {
         playbackGeneration.incrementAndGet()
         firstFrameSignal.getAndSet(null)?.cancel()
         cancelDeferredAudio()
         pendingAudio = null
-        Log.i(
-            logTag,
-            "playback: stopUvcStreaming gen=${playbackGeneration.get()} thread=${Thread.currentThread().name}",
-        )
-        previewRunning = false
-
-        var t0 = SystemClock.elapsedRealtime()
-        captureAudioRef.getAndSet(null)?.stop()
-        Log.i(logTag, "playback: captureAudio.stop ${SystemClock.elapsedRealtime() - t0}ms")
-        stopH264Decoder()
-
-        val camera = uvcCamera ?: run {
-            Log.i(logTag, "playback: stop no uvcCamera instance")
-            loggedFirstVideoFrame.set(false)
-            resetTelemetryCounters()
-            monitorCachedUsbDevice = null
-            return
-        }
-        t0 = SystemClock.elapsedRealtime()
-        runCatching {
-            camera.stopPreview()
-            Log.i(logTag, "playback: camera.stopPreview ${SystemClock.elapsedRealtime() - t0}ms")
-        }.onFailure { Log.e(logTag, "playback: stopPreview failed", it) }
-
-        t0 = SystemClock.elapsedRealtime()
-        runCatching {
-            camera.destroy()
-            Log.i(logTag, "playback: camera.destroy ${SystemClock.elapsedRealtime() - t0}ms")
-        }.onFailure { Log.e(logTag, "playback: destroy failed", it) }
-
-        uvcCamera = null
-        loggedFirstVideoFrame.set(false)
         resetTelemetryCounters()
-        
-        val dev = monitorCachedUsbDevice
-        monitorCachedUsbDevice = null
-        if (dev != null) {
-            runCatching {
-                ensureUsbMonitor().releaseCachedDevice(dev)
-            }.onFailure { Log.e(logTag, "playback: release cached USB device on stop failed", it) }
-        }
-        
-        Log.i(
-            logTag,
-            "playback: stopUvcStreaming done totalMs=${SystemClock.elapsedRealtime() - tWhole}",
-        )
+        return captureAudioRef.getAndSet(null)
     }
 
-    private fun startH264Decoder(surface: Surface, width: Int, height: Int, ownsSurface: Boolean) {
+    /**
+     * A wedged native call cannot safely be interrupted or destroyed concurrently. Queue
+     * cleanup behind it, register the wait before exposing a replacement, and leave the
+     * old worker responsible for its own camera even if open() has yet to return.
+     */
+    private fun retireSession(reason: String, expected: PreviewSession? = null, disposing: Boolean = false) {
+        synchronized(sessionLock) {
+            val owner = session
+            if (owner.retired || (expected != null && owner !== expected)) return
+            Log.i(logTag, "playback: retiring preview session ($reason)")
+            owner.retired = true
+            val audio = detachPlayback()
+            pendingDisposals.retire(owner.executor) {
+                try {
+                    runCatching { audio?.stop() }
+                    owner.releasePreview()
+                } finally {
+                    val monitor = synchronized(owner) { owner.monitor }
+                    runCatching { monitor?.destroy() }
+                        .onFailure { Log.w(logTag, "USBMonitor.destroy during teardown", it) }
+                }
+            }
+            if (!disposing) session = PreviewSession()
+        }
+    }
+
+    private fun PreviewSession.stopUvcStreamingBody() {
+        val audio = synchronized(sessionLock) {
+            if (retired) return
+            detachPlayback()
+        }
+        try {
+            audio?.stop()
+        } finally {
+            releasePreview()
+        }
+    }
+
+    /** Only the owning worker touches native resources, even after a stop timeout. */
+    private fun PreviewSession.releasePreview() {
+        val tWhole = SystemClock.elapsedRealtime()
+        previewRunning = false
+        stopH264Decoder()
+        val oldCamera = camera
+        camera = null
+        if (oldCamera != null) {
+            val t0 = SystemClock.elapsedRealtime()
+            runCatching { oldCamera.stopPreview() }
+                .onFailure { Log.e(logTag, "playback: stopPreview failed", it) }
+            Log.i(logTag, "playback: camera.stopPreview elapsedMs=${SystemClock.elapsedRealtime() - t0}")
+            runCatching { oldCamera.destroy() }
+                .onFailure { Log.e(logTag, "playback: destroy failed", it) }
+        }
+        cachedDevice?.let { dev ->
+            runCatching { monitor?.releaseCachedDevice(dev) }
+                .onFailure { Log.e(logTag, "playback: release cached USB device on stop failed", it) }
+        }
+        cachedDevice = null
+        Log.i(logTag, "playback: stopUvcStreaming done totalMs=${SystemClock.elapsedRealtime() - tWhole}")
+    }
+
+    private fun PreviewSession.startH264Decoder(surface: Surface, width: Int, height: Int, ownsSurface: Boolean) {
         stopH264Decoder()
         h264OutputSurfaceOwned = ownsSurface
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
@@ -1343,7 +1317,7 @@ class UvccameraLibPreviewBackend(
         Log.i(logTag, "playback: H264 MediaCodec decoder started ${width}x$height")
     }
 
-    private fun stopH264Decoder() {
+    private fun PreviewSession.stopH264Decoder() {
         var decoder: MediaCodec? = null
         var surface: Surface? = null
         synchronized(h264DecoderLock) {
@@ -1361,7 +1335,7 @@ class UvccameraLibPreviewBackend(
         h264OutputSurfaceOwned = false
     }
 
-    private fun queueH264Frame(encodedFrame: ByteBuffer) {
+    private fun PreviewSession.queueH264Frame(encodedFrame: ByteBuffer) {
         synchronized(h264DecoderLock) {
             val decoder = h264Decoder ?: return
             val inputIndex = try {
@@ -1707,6 +1681,12 @@ class UvccameraLibPreviewBackend(
         private const val UVC_PREVIEW_THREAD_NAME = "ConsolationUvcPreview"
 
         private const val STOP_JOIN_TIMEOUT_MS = 25_000L
+
+        /** Failed, unplugged and disposed sessions can outlive the activity that owned them. */
+        private val pendingDisposals = PendingTeardowns()
+
+        /** Well under the UI's 7 s connecting watchdog, to leave time for the stream to start. */
+        private const val DISPOSAL_WAIT_TIMEOUT_MS = 4_000L
 
         /** After [USBMonitor.releaseCachedDevice]; helps the gadget exit the prior streaming budget. */
         private const val POST_USB_RELEASE_SETTLE_MS = 80L

@@ -25,6 +25,7 @@ package org.centennialoss.consolation.uvc;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -149,6 +150,16 @@ public class UVCCamera {
 	}
 
 	private static native int nativeIoctlUsbReset(int fd);
+
+	/**
+	 * Keeps the native object alive for calls that must not wait for a teardown. Stopping the
+	 * preview can take seconds (it joins native threads that wait on USB), and it holds this
+	 * object's monitor throughout, so anything the UI thread calls must not be synchronized.
+	 * Such a call takes the read lock with tryLock() and gives up if that fails; teardown holds
+	 * the write lock. Readers do not exclude each other, so tryLock() fails only for a teardown.
+	 * Lock order: monitor, then this.
+	 */
+	private final ReentrantReadWriteLock mTeardownLock = new ReentrantReadWriteLock();
 
 	private UsbControlBlock mCtrlBlock;
 	/** Owned when using [setPreviewTexture]; released in [close]. */
@@ -277,10 +288,15 @@ public class UVCCamera {
     		mPreviewSurface.release();
     		mPreviewSurface = null;
     	}
-    	if (mNativePtr != 0) {
-    		nativeRelease(mNativePtr);
-//    		mNativePtr = 0;	// Do not clear here: nativeRelease ends up calling nativeDestroy
-    	}
+		mTeardownLock.writeLock().lock();
+		try {
+			if (mNativePtr != 0) {
+				nativeRelease(mNativePtr);
+//				mNativePtr = 0;	// Do not clear here: nativeRelease ends up calling nativeDestroy
+			}
+		} finally {
+			mTeardownLock.writeLock().unlock();
+		}
     	if (mCtrlBlock != null) {
 			mCtrlBlock.close();
    			mCtrlBlock = null;
@@ -485,15 +501,22 @@ public class UVCCamera {
 	 * Rotation (0/90/180/270), mirror flags, zoom scale, pan (in NDC units,
 	 * -1..1 across the surface) and the fit-to-screen content box as a fraction
 	 * of the surface (fitX, fitY &lt;= 1) applied by the native GPU renderer.
-	 * Synchronized with {@link #destroy()}: the UI thread calls this while the
-	 * preview executor may be freeing the native object.
+	 * Called on the UI thread, so it never waits for a teardown on another thread:
+	 * it does nothing then, as there is no more preview to transform.
 	 */
-	public synchronized void setPreviewTransform(final int rotationDegrees, final boolean flipH,
+	public void setPreviewTransform(final int rotationDegrees, final boolean flipH,
 			final boolean flipV, final float scale, final float panXNdc, final float panYNdc,
 			final float fitX, final float fitY) {
-		if (mNativePtr != 0) {
-			nativeSetPreviewTransform(mNativePtr, rotationDegrees, flipH, flipV, scale, panXNdc, panYNdc,
-				fitX, fitY);
+		if (!mTeardownLock.readLock().tryLock()) {
+			return;
+		}
+		try {
+			if (mNativePtr != 0) {
+				nativeSetPreviewTransform(mNativePtr, rotationDegrees, flipH, flipV, scale, panXNdc, panYNdc,
+					fitX, fitY);
+			}
+		} finally {
+			mTeardownLock.readLock().unlock();
 		}
 	}
 
@@ -543,11 +566,21 @@ public class UVCCamera {
 		}
 	}
 
-	public synchronized long[] getAndResetProcessingStats() {
-		if (mNativePtr != 0) {
-			final long[] stats = nativeGetAndResetProcessingStats(mNativePtr);
-			if (stats != null) {
-				return stats;
+	/**
+	 * Called on the UI thread, so it never waits for a teardown on another thread: the stats
+	 * are all zero then.
+	 */
+	public long[] getAndResetProcessingStats() {
+		if (mTeardownLock.readLock().tryLock()) {
+			try {
+				if (mNativePtr != 0) {
+					final long[] stats = nativeGetAndResetProcessingStats(mNativePtr);
+					if (stats != null) {
+						return stats;
+					}
+				}
+			} finally {
+				mTeardownLock.readLock().unlock();
 			}
 		}
 		return new long[PROCESSING_STATS_COUNT];
@@ -569,7 +602,12 @@ public class UVCCamera {
     	setPreviewFrameCallback(null, 0);
     	setFrameCallback(null, 0);
     	if (mCtrlBlock != null) {
-    		nativeStopPreview(mNativePtr);
+			mTeardownLock.writeLock().lock();
+			try {
+				nativeStopPreview(mNativePtr);
+			} finally {
+				mTeardownLock.writeLock().unlock();
+			}
     	}
     }
 
@@ -578,9 +616,14 @@ public class UVCCamera {
      */
     public synchronized void destroy() {
     	close();
-    	if (mNativePtr != 0) {
-    		nativeDestroy(mNativePtr);
-    		mNativePtr = 0;
+		mTeardownLock.writeLock().lock();
+		try {
+			if (mNativePtr != 0) {
+				nativeDestroy(mNativePtr);
+				mNativePtr = 0;
+			}
+		} finally {
+			mTeardownLock.writeLock().unlock();
     	}
     }
 

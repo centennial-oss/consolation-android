@@ -1365,7 +1365,14 @@ public final class USBMonitor {
 					if (monitor.mOnDeviceConnectListener != null) {
 						monitor.mOnDeviceConnectListener.onDisconnect(mWeakDevice.get(), UsbControlBlock.this);
 					}
-					monitor.mCtrlBlocks.remove(getDevice());
+					// Forget this block only. A clone shares the original's key, and equals() says they
+					// are the same, but only the original is cached: dropping it here would leave its
+					// connection open for good.
+					final UsbDevice device = getDevice();
+					if (device != null) {
+						monitor.mCtrlBlocks.computeIfPresent(device,
+							(key, cached) -> cached == UsbControlBlock.this ? null : cached);
+					}
 				}
 			}
 		}
