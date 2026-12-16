@@ -256,17 +256,19 @@ private:
 	pthread_cond_t capture_sync;
 	uvc_frame_t *captureQueu;			// keep latest frame
 	UVCGpuPreviewRenderer *mGpuPreviewRenderer;
-	float mPreviewXform[9];		/**< guarded by preview_mutex */
+	/** UI updates take only transform_mutex. The renderer snapshots these
+	 * fields under it before calling any window or graphics API. */
+	pthread_mutex_t transform_mutex;
+	float mPreviewXform[9];
 	/** Fit-to-screen content box as a fraction of the preview surface (<= 1 per axis);
-	 * the CPU fallback pads its buffers to this shape.  Guarded by preview_mutex. */
+	 * the CPU fallback pads its buffers to this shape.  Guarded by transform_mutex. */
 	float mPreviewFitX;
 	float mPreviewFitY;
+	bool mPreviewSurfaceSizeDirty;
 	/** Buffer geometry last applied to mPreviewWindow; 0x0 = the window's own size
 	 * (GPU path).  Guarded by preview_mutex. */
 	int32_t mPreviewGeomWidth;
 	int32_t mPreviewGeomHeight;
-	/** Set when the view may have resized, so the GPU renderer re-reads its surface size. */
-	bool mPreviewSurfaceSizeDirty;
 	uvc_frame_t *mMjpegPreviewYuvFrame;
 	jobject mFrameCallbackObj;
 	convFunc_t mFrameCallbackFunc;
